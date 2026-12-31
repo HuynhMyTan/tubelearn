@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/permissions.dart';
@@ -27,7 +27,8 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
 
   Future<void> _refresh() async {
     try {
-      await ref.refresh(feedProvider.future);
+      ref.invalidate(feedProvider);
+      await ref.read(feedProvider.future);
     } catch (_) {
       // The error state is rendered by the provider's AsyncValue.
     }

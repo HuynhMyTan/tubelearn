@@ -1,6 +1,6 @@
 import 'package:audio_service/audio_service.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
@@ -99,10 +99,7 @@ class PlayerScreen extends ConsumerWidget {
             ),
             SliverReorderableList(
               itemCount: queue.length,
-              onReorder: (oldIndex, newIndex) {
-                final target = newIndex > oldIndex ? newIndex - 1 : newIndex;
-                handler.moveQueueItem(oldIndex, target);
-              },
+              onReorderItem: handler.moveQueueItem,
               itemBuilder: (context, i) {
                 final q = queue[i];
                 final isCurrent = i == currentIndex;

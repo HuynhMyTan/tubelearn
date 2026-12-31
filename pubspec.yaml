@@ -33,6 +33,7 @@ dependencies:
   permission_handler: ^13.0.0 # POST_NOTIFICATIONS on Android 13+
 
   # --- UI --------------------------------------------------------------------
+  material_ui: ^1.2.0
   cached_network_image: ^4.0.0
 
   # Added in later phases: dio (SponsorBlock, downloads), floating (Android PiP),
