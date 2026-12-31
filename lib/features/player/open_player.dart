@@ -1,0 +1,52 @@
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import '../../core/providers.dart';
+import '../../data/models/video_item.dart';
+import '../player/player_screen.dart';
+
+/// Starts playing `items[index]` (with the whole list as the queue) and opens
+/// the player. If that video is already playing, only the screen is opened.
+void playFromList(
+  BuildContext context,
+  WidgetRef ref,
+  List<VideoItem> items,
+  int index,
+) {
+  final handler = ref.read(audioHandlerProvider);
+  final navigator = Navigator.of(context);
+  if (handler.mediaItem.value?.id != items[index].id) {
+    unawaited(handler.playVideos(items, index));
+  }
+  unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const PlayerScreen())));
+}
+
+void openPlayer(BuildContext context) {
+  unawaited(Navigator.of(context)
+      .push(MaterialPageRoute<void>(builder: (_) => const PlayerScreen())));
+}
+
+void playNextVideo(BuildContext context, WidgetRef ref, VideoItem video) {
+  unawaited(ref.read(audioHandlerProvider).playNext(video));
+  _showSnack(context, 'Playing next: ${video.title}');
+}
+
+void enqueueVideo(BuildContext context, WidgetRef ref, VideoItem video) {
+  unawaited(ref.read(audioHandlerProvider).enqueue(video));
+  _showSnack(context, 'Added to queue: ${video.title}');
+}
+
+void _showSnack(BuildContext context, String message) {
+  final messenger = ScaffoldMessenger.maybeOf(context);
+  if (messenger == null) return;
+  messenger
+    ..hideCurrentSnackBar()
+    ..showSnackBar(
+      SnackBar(
+        content: Text(message, maxLines: 1, overflow: TextOverflow.ellipsis),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+}

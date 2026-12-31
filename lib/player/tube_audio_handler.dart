@@ -1,0 +1,563 @@
+import 'dart:async';
+
+import 'package:audio_service/audio_service.dart';
+import 'package:audio_session/audio_session.dart'
+    show
+        AudioInterruptionEvent,
+        AudioInterruptionType,
+        AudioSession,
+        AudioSessionConfiguration;
+import 'package:flutter/widgets.dart';
+import 'package:media_kit/media_kit.dart';
+import 'package:media_kit_video/media_kit_video.dart';
+
+import '../data/models/stream_models.dart';
+import '../data/models/video_item.dart';
+import '../data/prefs_repository.dart';
+import '../data/youtube_service.dart';
+
+/// Single owner of the media_kit [Player].
+///
+/// UI, notification, lock screen and headset buttons all talk to this handler,
+/// so there is exactly one audio engine and one audio session.
+class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
+  TubeAudioHandler({required this.youtube, required this.prefs}) {
+    player = Player(configuration: const PlayerConfiguration(title: 'TubeLearn'));
+    videoController = VideoController(player);
+    _listenToPlayer();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_configureAudioSession());
+  }
+
+  final YoutubeService youtube;
+  final PrefsRepository prefs;
+
+  late final Player player;
+  late final VideoController videoController;
+
+  final List<StreamSubscription<dynamic>> _subscriptions = <StreamSubscription<dynamic>>[];
+  final StreamController<QualityInfo> _qualityController =
+      StreamController<QualityInfo>.broadcast();
+
+  AudioSession? _session;
+  ResolvedStreams? _resolved;
+  QualityInfo _quality = QualityInfo.empty;
+
+  int _index = -1;
+  int _loadToken = 0;
+  bool _loading = false;
+  bool _wantPlay = false;
+  bool _ended = false;
+  bool _stopped = true;
+  String? _error;
+  bool _inBackground = false;
+  bool _resumeAfterInterruption = false;
+  DateTime _lastBroadcast = DateTime.fromMillisecondsSinceEpoch(0);
+
+  // ------------------------------------------------------------ public API --
+
+  QualityInfo get quality => _quality;
+  Stream<QualityInfo> get qualityStream => _qualityController.stream;
+
+  /// Replaces the queue with [videos] and starts playing [index].
+  Future<void> playVideos(List<VideoItem> videos, int index) async {
+    if (videos.isEmpty || index < 0 || index >= videos.length) return;
+    queue.add(<MediaItem>[for (final v in videos) _toMediaItem(v)]);
+    await _playIndex(index);
+  }
+
+  /// Inserts [video] right after the currently playing item, or plays it
+  /// immediately if nothing is active.
+  Future<void> playNext(VideoItem video) async {
+    final item = _toMediaItem(video);
+    final current = List<MediaItem>.of(queue.value);
+    if (_stopped || current.isEmpty || _index < 0) {
+      queue.add(<MediaItem>[item]);
+      await _playIndex(0);
+      return;
+    }
+    final insertAt = (_index + 1).clamp(0, current.length);
+    current.insert(insertAt, item);
+    queue.add(current);
+    _broadcast();
+  }
+
+  /// Appends [video] to the end of the queue, or plays it immediately if
+  /// nothing is active.
+  Future<void> enqueue(VideoItem video) async {
+    final item = _toMediaItem(video);
+    final current = List<MediaItem>.of(queue.value);
+    if (_stopped || current.isEmpty || _index < 0) {
+      queue.add(<MediaItem>[item]);
+      await _playIndex(0);
+      return;
+    }
+    current.add(item);
+    queue.add(current);
+    _broadcast();
+  }
+
+  /// Moves a queue item from [oldIndex] to [newIndex] (standard list index,
+  /// already adjusted for removal) while keeping the current track active.
+  void moveQueueItem(int oldIndex, int newIndex) {
+    final current = List<MediaItem>.of(queue.value);
+    if (oldIndex < 0 ||
+        oldIndex >= current.length ||
+        newIndex < 0 ||
+        newIndex >= current.length ||
+        oldIndex == newIndex) {
+      return;
+    }
+    final moved = current.removeAt(oldIndex);
+    current.insert(newIndex, moved);
+    if (_index == oldIndex) {
+      _index = newIndex;
+    } else if (oldIndex < _index && newIndex >= _index) {
+      _index--;
+    } else if (oldIndex > _index && newIndex <= _index) {
+      _index++;
+    }
+    queue.add(current);
+    _broadcast();
+  }
+
+  /// Switches quality for the current video, keeping position, and remembers the choice.
+  Future<void> setQuality(int height) async {
+    final resolved = _resolved;
+    if (resolved == null || _loading) return;
+    final option = resolved.optionForHeight(height);
+    if (option == null) return;
+
+    await prefs.setPreferredQuality(height);
+    final resumeAt = player.state.position;
+    final shouldPlay = _wantPlay;
+    final token = ++_loadToken;
+    _loading = true;
+    _broadcast();
+    try {
+      await _open(option, resolved, token, resumeAt: resumeAt);
+      if (token != _loadToken) return;
+      _publishQuality(QualityInfo(heights: resolved.heights, selected: option.height));
+      _loading = false;
+      if (shouldPlay) await player.play();
+    } catch (e) {
+      if (token != _loadToken) return;
+      _error = _describe(e);
+    }
+    if (token == _loadToken) {
+      _loading = false;
+      _broadcast();
+    }
+  }
+
+  // ------------------------------------------------------- audio_service API --
+
+  @override
+  Future<void> play() async {
+    if (queue.value.isEmpty) return;
+    if (_error != null || _resolved == null) {
+      await _playIndex(_index < 0 ? 0 : _index);
+      return;
+    }
+    _wantPlay = true;
+    if (_ended) {
+      _ended = false;
+      await player.seek(Duration.zero);
+    }
+    if (!await _activateSession()) {
+      _wantPlay = false;
+      _broadcast();
+      return;
+    }
+    await player.play();
+    _broadcast();
+  }
+
+  @override
+  Future<void> pause() async {
+    _wantPlay = false;
+    await player.pause();
+    _broadcast();
+  }
+
+  @override
+  Future<void> seek(Duration position) async {
+    await player.seek(position);
+    _ended = false;
+    _broadcast();
+  }
+
+  @override
+  Future<void> skipToNext() async {
+    if (_index + 1 < queue.value.length) {
+      await _playIndex(_index + 1);
+    }
+  }
+
+  @override
+  Future<void> skipToPrevious() async {
+    if (player.state.position > const Duration(seconds: 3) || _index <= 0) {
+      await seek(Duration.zero);
+    } else {
+      await _playIndex(_index - 1);
+    }
+  }
+
+  @override
+  Future<void> skipToQueueItem(int index) => _playIndex(index);
+
+  @override
+  Future<void> addQueueItem(MediaItem mediaItem) async {
+    final current = List<MediaItem>.of(queue.value)..add(mediaItem);
+    queue.add(current);
+    if (_stopped || _index < 0) {
+      await _playIndex(current.length - 1);
+    } else {
+      _broadcast();
+    }
+  }
+
+  @override
+  Future<void> removeQueueItemAt(int index) async {
+    final current = List<MediaItem>.of(queue.value);
+    if (index < 0 || index >= current.length) return;
+    current.removeAt(index);
+    queue.add(current);
+
+    if (current.isEmpty) {
+      await stop();
+      return;
+    }
+    if (index < _index) {
+      _index--;
+      _broadcast();
+    } else if (index == _index) {
+      final nextIndex = index < current.length ? index : current.length - 1;
+      await _playIndex(nextIndex);
+    } else {
+      _broadcast();
+    }
+  }
+
+  @override
+  Future<void> setSpeed(double speed) async {
+    await player.setRate(speed);
+    _broadcast();
+  }
+
+  @override
+  Future<void> onTaskRemoved() async {
+    if (!player.state.playing) {
+      await stop();
+    }
+  }
+
+  @override
+  Future<void> stop() async {
+    _loadToken++;
+    _index = -1;
+    _wantPlay = false;
+    _loading = false;
+    _ended = false;
+    _error = null;
+    _stopped = true;
+    _resolved = null;
+    _publishQuality(QualityInfo.empty);
+    mediaItem.add(null);
+    queue.add(const <MediaItem>[]);
+    await player.stop();
+    try {
+      await _session?.setActive(false);
+    } catch (_) {
+      // Deactivation failures are harmless.
+    }
+    playbackState.add(PlaybackState());
+    await super.stop();
+  }
+
+  // --------------------------------------------------------------- playback --
+
+  Future<void> _playIndex(int index) async {
+    final items = queue.value;
+    if (index < 0 || index >= items.length) return;
+
+    final token = ++_loadToken;
+    _index = index;
+    _loading = true;
+    _wantPlay = true;
+    _ended = false;
+    _stopped = false;
+    _error = null;
+    _resolved = null;
+    _publishQuality(QualityInfo.empty);
+    mediaItem.add(items[index]);
+    _broadcast();
+
+    try {
+      final resolved = await youtube.resolveStreams(items[index].id);
+      if (token != _loadToken) return;
+      _resolved = resolved;
+
+      final option = resolved.pick(prefs.preferredQuality);
+      await _open(option, resolved, token);
+      if (token != _loadToken) return;
+
+      _publishQuality(QualityInfo(heights: resolved.heights, selected: option?.height));
+      _loading = false;
+
+      if (_error == null && _wantPlay && await _activateSession()) {
+        await player.play();
+      } else {
+        _wantPlay = false;
+      }
+    } catch (e) {
+      if (token != _loadToken) return;
+      _error = _describe(e);
+      _wantPlay = false;
+    }
+    if (token == _loadToken) {
+      _loading = false;
+      _broadcast();
+    }
+  }
+
+  /// Opens [option] (or the audio-only stream when there is no video option).
+  Future<void> _open(
+    QualityOption? option,
+    ResolvedStreams resolved,
+    int token, {
+    Duration? resumeAt,
+  }) async {
+    final platform = player.platform;
+    if (platform is NativePlayer) {
+      await platform.setProperty('user-agent', resolved.userAgent);
+    }
+
+    final primary = option?.videoUrl ?? resolved.audioOnlyUrl;
+    if (primary == null) throw StateError('No playable stream found.');
+
+    await player.open(Media(primary.toString()), play: false);
+    if (token != _loadToken) return;
+
+    if (_inBackground) {
+      await _setVideoEnabled(false);
+      if (token != _loadToken) return;
+    }
+
+    final separateAudio = option?.audioUrl;
+    if (separateAudio != null) {
+      // audio-add only works once the file is loaded.
+      await _waitForDuration();
+      if (token != _loadToken) return;
+      await player.setAudioTrack(AudioTrack.uri(separateAudio.toString()));
+    }
+
+    if (resumeAt != null && resumeAt > Duration.zero) {
+      await _waitForDuration();
+      if (token != _loadToken) return;
+      await player.seek(resumeAt);
+    }
+  }
+
+  Future<void> _waitForDuration() async {
+    if (player.state.duration > Duration.zero) return;
+    try {
+      await player.stream.duration
+          .firstWhere((d) => d > Duration.zero)
+          .timeout(const Duration(seconds: 20));
+    } on TimeoutException {
+      // Continue anyway; playback may still work.
+    }
+  }
+
+  // ------------------------------------------------------- player listeners --
+
+  void _listenToPlayer() {
+    _subscriptions
+      ..add(player.stream.playing.listen((_) => _broadcast()))
+      ..add(player.stream.buffering.listen((_) => _broadcast()))
+      ..add(player.stream.rate.listen((_) => _broadcast()))
+      ..add(player.stream.completed.listen(_onCompleted))
+      ..add(player.stream.duration.listen(_onDuration))
+      ..add(player.stream.position.listen(_onPosition))
+      ..add(player.stream.error.listen(_onPlayerError));
+  }
+
+  void _onCompleted(bool completed) {
+    if (!completed || _loading || _stopped) return;
+    if (_index + 1 < queue.value.length) {
+      unawaited(skipToNext());
+    } else {
+      _ended = true;
+      _wantPlay = false;
+      _broadcast();
+    }
+  }
+
+  void _onDuration(Duration duration) {
+    final item = mediaItem.value;
+    if (item != null && duration > Duration.zero) {
+      final known = item.duration;
+      if (known == null || (known - duration).abs() > const Duration(seconds: 2)) {
+        mediaItem.add(item.copyWith(duration: duration));
+      }
+    }
+    _broadcast();
+  }
+
+  void _onPosition(Duration _) {
+    // The system extrapolates position while playing; refresh now and then.
+    if (DateTime.now().difference(_lastBroadcast) > const Duration(seconds: 5)) {
+      _broadcast();
+    }
+  }
+
+  void _onPlayerError(String message) {
+    if (_stopped || message.isEmpty) return;
+    _error = message;
+    _wantPlay = false;
+    _broadcast();
+  }
+
+  // ---------------------------------------------------------- playback state --
+
+  void _broadcast() {
+    _lastBroadcast = DateTime.now();
+    if (_stopped) return;
+
+    final state = player.state;
+    final playing = _loading ? _wantPlay : state.playing;
+    playbackState.add(
+      PlaybackState(
+        controls: <MediaControl>[
+          MediaControl.skipToPrevious,
+          if (playing) MediaControl.pause else MediaControl.play,
+          MediaControl.skipToNext,
+        ],
+        systemActions: const <MediaAction>{MediaAction.seek},
+        androidCompactActionIndices: const <int>[0, 1, 2],
+        processingState: _processingState(state),
+        playing: playing,
+        updatePosition: state.position,
+        bufferedPosition: state.buffer,
+        speed: state.rate,
+        queueIndex: _index < 0 ? null : _index,
+        errorCode: _error == null ? null : 1,
+        errorMessage: _error,
+      ),
+    );
+  }
+
+  AudioProcessingState _processingState(PlayerState state) {
+    if (_error != null) return AudioProcessingState.error;
+    if (_loading) return AudioProcessingState.loading;
+    if (_ended) return AudioProcessingState.completed;
+    if (_index < 0) return AudioProcessingState.idle;
+    if (state.buffering) return AudioProcessingState.buffering;
+    return AudioProcessingState.ready;
+  }
+
+  void _publishQuality(QualityInfo info) {
+    _quality = info;
+    if (!_qualityController.isClosed) _qualityController.add(info);
+  }
+
+  MediaItem _toMediaItem(VideoItem v) {
+    return MediaItem(
+      id: v.id,
+      title: v.title,
+      artist: v.channel,
+      duration: v.duration,
+      artUri: Uri.parse(v.artworkUrl),
+    );
+  }
+
+  String _describe(Object error) {
+    final text = error.toString();
+    return text.length > 180 ? '${text.substring(0, 180)}…' : text;
+  }
+
+  // -------------------------------------------------- audio session / focus --
+
+  Future<void> _configureAudioSession() async {
+    try {
+      final session = await AudioSession.instance;
+      _session = session;
+      await session.configure(const AudioSessionConfiguration.music());
+      _subscriptions
+        ..add(session.interruptionEventStream.listen(_onInterruption))
+        ..add(session.becomingNoisyEventStream.listen((_) => unawaited(pause())));
+    } catch (_) {
+      // Playback still works without focus handling.
+    }
+  }
+
+  Future<bool> _activateSession() async {
+    try {
+      final session = _session ?? await AudioSession.instance;
+      _session = session;
+      return await session.setActive(true);
+    } catch (_) {
+      return true; // Don't block playback on session errors.
+    }
+  }
+
+  void _onInterruption(AudioInterruptionEvent event) {
+    if (event.begin) {
+      switch (event.type) {
+        case AudioInterruptionType.duck:
+          unawaited(player.setVolume(30));
+        case AudioInterruptionType.pause:
+        case AudioInterruptionType.unknown:
+          if (player.state.playing || _wantPlay) {
+            _resumeAfterInterruption = event.type == AudioInterruptionType.pause;
+            _wantPlay = false;
+            unawaited(player.pause());
+            _broadcast();
+          }
+      }
+    } else {
+      switch (event.type) {
+        case AudioInterruptionType.duck:
+          unawaited(player.setVolume(100));
+        case AudioInterruptionType.pause:
+          if (_resumeAfterInterruption) {
+            _wantPlay = true;
+            unawaited(player.play());
+            _broadcast();
+          }
+          _resumeAfterInterruption = false;
+        case AudioInterruptionType.unknown:
+          _resumeAfterInterruption = false;
+      }
+    }
+  }
+
+  // -------------------------------------------------------------- lifecycle --
+
+  /// iOS forbids GPU work in the background and Android wastes battery, so drop
+  /// the video track while the app is not visible. Audio keeps playing.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+        _inBackground = true;
+        unawaited(_setVideoEnabled(false));
+      case AppLifecycleState.resumed:
+        _inBackground = false;
+        unawaited(_setVideoEnabled(true));
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.detached:
+        break;
+    }
+  }
+
+  Future<void> _setVideoEnabled(bool enabled) async {
+    try {
+      await player.setVideoTrack(enabled ? VideoTrack.auto() : VideoTrack.no());
+    } catch (_) {
+      // Ignore: no media loaded yet.
+    }
+  }
+}

@@ -1,0 +1,47 @@
+name: tubelearn
+description: A personal, open-source media client built with Flutter for learning purposes.
+publish_to: "none"
+version: 0.1.0+1
+
+environment:
+  # audio_service / audio_session require Dart >= 3.6. `pub` still picks the
+  # newest versions that your installed SDK supports.
+  sdk: ^3.6.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+  # --- Data extraction -------------------------------------------------------
+  youtube_explode_dart: ^3.1.0
+
+  # --- Playback (media_kit for BOTH audio + video; no just_audio!) ------------
+  media_kit: ^1.2.0
+  media_kit_video: ^2.0.0
+  media_kit_libs_video: ^1.0.6
+  audio_service: ^0.18.17 # background audio, notification & lock-screen controls
+  audio_session: ^0.2.0 # AVAudioSession / AudioFocus configuration
+
+  # --- State management ------------------------------------------------------
+  flutter_riverpod: ^3.0.0
+
+  # --- Local storage ---------------------------------------------------------
+  hive_ce: ^2.11.0
+  hive_ce_flutter: ^2.3.0
+
+  # --- Platform helpers ------------------------------------------------------
+  permission_handler: ^13.0.0 # POST_NOTIFICATIONS on Android 13+
+
+  # --- UI --------------------------------------------------------------------
+  cached_network_image: ^4.0.0
+
+  # Added in later phases: dio (SponsorBlock, downloads), floating (Android PiP),
+  # path_provider (downloads directory).
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
