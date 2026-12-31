@@ -31,4 +31,10 @@ if (Test-Path $pbx) {
   (Get-Content $pbx -Raw) -replace 'IPHONEOS_DEPLOYMENT_TARGET = [0-9.]+;', 'IPHONEOS_DEPLOYMENT_TARGET = 13.0;' |
     Set-Content $pbx -NoNewline
 }
+
+$gradle = 'android/app/build.gradle.kts'
+if (Test-Path $gradle) {
+  (Get-Content $gradle -Raw) -replace 'compileSdk = flutter\.compileSdkVersion', 'compileSdk = 37' |
+    Set-Content $gradle -NoNewline
+}
 Write-Host 'Bootstrap complete.'

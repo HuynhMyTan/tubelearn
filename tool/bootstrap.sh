@@ -30,4 +30,10 @@ if [ -f ios/Runner.xcodeproj/project.pbxproj ]; then
   rm -f ios/Runner.xcodeproj/project.pbxproj.bak
 fi
 
+# permission_handler_android >= 14.2 requires compileSdk 37
+if [ -f android/app/build.gradle.kts ]; then
+  sed -i.bak 's/compileSdk = flutter.compileSdkVersion/compileSdk = 37/g' android/app/build.gradle.kts
+  rm -f android/app/build.gradle.kts.bak
+fi
+
 echo "Bootstrap complete."
