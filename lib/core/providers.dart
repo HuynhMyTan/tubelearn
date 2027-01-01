@@ -244,17 +244,18 @@ final inPipProvider = StreamProvider<bool>((ref) async* {
 
 // --- Watch details (description, comments, related videos) ------------------
 
-final List<KeepAliveLink> _recentVideoDetailsLinks = <KeepAliveLink>[];
+final List<VoidCallback> _recentVideoDetailsClosers = <VoidCallback>[];
 
 final videoDetailsProvider =
     FutureProvider.autoDispose.family<VideoDetails, String>((ref, videoId) async {
   // Keep up to 12 recently viewed videos cached in memory so swiping down to
   // Home and reopening the player NEVER reloads the videos below!
   final link = ref.keepAlive();
-  _recentVideoDetailsLinks.add(link);
-  ref.onDispose(() => _recentVideoDetailsLinks.remove(link));
-  if (_recentVideoDetailsLinks.length > 12) {
-    _recentVideoDetailsLinks.removeAt(0).close();
+  void closeLink() => link.close();
+  _recentVideoDetailsClosers.add(closeLink);
+  ref.onDispose(() => _recentVideoDetailsClosers.remove(closeLink));
+  if (_recentVideoDetailsClosers.length > 12) {
+    _recentVideoDetailsClosers.removeAt(0)();
   }
 
   final youtube = ref.watch(youtubeServiceProvider);
