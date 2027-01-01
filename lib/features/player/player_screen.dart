@@ -38,8 +38,10 @@ class PlayerScreen extends ConsumerStatefulWidget {
 }
 
 class _PlayerScreenState extends ConsumerState<PlayerScreen> {
+  final GlobalKey _videoKey = GlobalKey();
   bool _controlsVisible = true;
   bool _fullscreen = false;
+  bool _togglingFullscreen = false;
   bool _queueExpanded = false;
 
   // Double-tap seek feedback
@@ -101,8 +103,20 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   void _toggleControls() {
-    setState(() => _controlsVisible = !_controlsVisible);
-    if (_controlsVisible) _scheduleControlsHide();
+    final next = !_controlsVisible;
+    setState(() => _controlsVisible = next);
+    if (next) {
+      _scheduleControlsHide();
+    } else {
+      _hideControlsTimer?.cancel();
+    }
+  }
+
+  void _hideControlsNow() {
+    _hideControlsTimer?.cancel();
+    if (_controlsVisible) {
+      setState(() => _controlsVisible = false);
+    }
   }
 
   void _handleDoubleTapSeek(bool forward) {
@@ -165,30 +179,44 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   }
 
   Future<void> _setFullscreen(bool enter) async {
-    if (_fullscreen == enter) return;
-    setState(() {
-      _fullscreen = enter;
-      _controlsVisible = true;
-    });
-    if (enter) {
-      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
-      await SystemChrome.setPreferredOrientations(const <DeviceOrientation>[
-        DeviceOrientation.landscapeLeft,
-        DeviceOrientation.landscapeRight,
-      ]);
-      _scheduleControlsHide();
-    } else {
-      await _restoreSystemChrome();
+    if (_fullscreen == enter || _togglingFullscreen) return;
+    _togglingFullscreen = true;
+    try {
+      if (enter) {
+        if (mounted) {
+          setState(() {
+            _fullscreen = true;
+            _controlsVisible = true;
+            _dragDownOffset = 0.0;
+          });
+        }
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+        await SystemChrome.setPreferredOrientations(const <DeviceOrientation>[
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]);
+        _scheduleControlsHide();
+      } else {
+        await _restoreSystemChrome();
+        if (mounted) {
+          setState(() {
+            _fullscreen = false;
+            _controlsVisible = true;
+            _dragDownOffset = 0.0;
+          });
+        }
+        _scheduleControlsHide();
+      }
+    } finally {
+      _togglingFullscreen = false;
     }
   }
 
   Future<void> _restoreSystemChrome() async {
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
     await SystemChrome.setPreferredOrientations(const <DeviceOrientation>[
       DeviceOrientation.portraitUp,
-      DeviceOrientation.landscapeLeft,
-      DeviceOrientation.landscapeRight,
     ]);
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
   }
 
   @override
@@ -241,31 +269,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             controller: handler.videoController,
             controls: NoVideoControls,
             pauseUponEnteringBackgroundMode: false,
-          ),
-        ),
-      );
-    }
-
-    if (_fullscreen && !audioOnly) {
-      return PopScope(
-        canPop: false,
-        onPopInvokedWithResult: (didPop, result) {
-          if (!didPop) unawaited(_setFullscreen(false));
-        },
-        child: Scaffold(
-          backgroundColor: Colors.black,
-          body: SafeArea(
-            child: _buildVideoSurface(
-              handler: handler,
-              playing: playing,
-              busy: busy,
-              error: error,
-              quality: quality,
-              audioOnly: audioOnly,
-              volume: volume,
-              sleepTimer: sleepTimer,
-              isFullscreen: true,
-            ),
           ),
         ),
       );
@@ -412,38 +415,67 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
       if (isDownloaded) 'Offline ready',
     ].join(' • ');
 
-    return Scaffold(
-      body: Transform.translate(
-        offset: Offset(0, _dragDownOffset),
-        child: Column(
-          children: [
-            // Pinned edge-to-edge 16:9 YouTube player right below status bar
-            ColoredBox(
-              color: Colors.black,
-              child: SafeArea(
-                bottom: false,
-                child: AspectRatio(
-                  aspectRatio: 16 / 9,
-                  child: _buildVideoSurface(
-                    handler: handler,
-                    playing: playing,
-                    busy: busy,
-                    error: error,
-                    quality: quality,
-                    audioOnly: false,
-                    volume: volume,
-                    sleepTimer: sleepTimer,
-                    isFullscreen: false,
+    return PopScope(
+      canPop: !_fullscreen,
+      onPopInvokedWithResult: (didPop, result) {
+        if (!didPop && _fullscreen) unawaited(_setFullscreen(false));
+      },
+      child: Scaffold(
+        backgroundColor: _fullscreen ? Colors.black : null,
+        body: Transform.translate(
+          offset: Offset(0, _fullscreen ? 0.0 : _dragDownOffset),
+          child: Column(
+            children: [
+              // Unified video container for BOTH normal & fullscreen mode so the
+              // native iOS Video texture is reparented via GlobalKey and NEVER
+              // destroyed/recreated (prevents fullscreen exit freeze!).
+              if (_fullscreen)
+                Expanded(
+                  child: ColoredBox(
+                    color: Colors.black,
+                    child: SafeArea(
+                      child: _buildVideoSurface(
+                        handler: handler,
+                        playing: playing,
+                        busy: busy,
+                        error: error,
+                        quality: quality,
+                        audioOnly: false,
+                        volume: volume,
+                        sleepTimer: sleepTimer,
+                        isFullscreen: true,
+                      ),
+                    ),
+                  ),
+                )
+              else
+                ColoredBox(
+                  color: Colors.black,
+                  child: SafeArea(
+                    bottom: false,
+                    child: AspectRatio(
+                      aspectRatio: 16 / 9,
+                      child: _buildVideoSurface(
+                        handler: handler,
+                        playing: playing,
+                        busy: busy,
+                        error: error,
+                        quality: quality,
+                        audioOnly: false,
+                        volume: volume,
+                        sleepTimer: sleepTimer,
+                        isFullscreen: false,
+                      ),
+                    ),
                   ),
                 ),
-              ),
-            ),
 
-            // Scrollable YouTube Watch content underneath
-            Expanded(
-              child: CustomScrollView(
-                scrollCacheExtent: const ScrollCacheExtent.pixels(700),
-                slivers: [
+              // Scrollable YouTube Watch content underneath (hidden while fullscreen)
+              if (!_fullscreen)
+                Expanded(
+                  child: CustomScrollView(
+                    scrollCacheExtent: const ScrollCacheExtent.pixels(700),
+                    slivers: [
                 // Title + expandable "...more" description trigger
                 SliverToBoxAdapter(
                   child: InkWell(
@@ -671,6 +703,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           ],
         ),
       ),
+    ),
     );
   }
 
@@ -924,7 +957,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   label: const Text('Retry'),
                   onPressed: videoId == null
                       ? null
-                      : () => ref.invalidate(videoDetailsProvider(videoId)),
+                      : () {
+                          ref.read(youtubeServiceProvider).invalidateVideoDetails(videoId);
+                          ref.invalidate(videoDetailsProvider(videoId));
+                        },
                 ),
               ],
             ),
@@ -953,7 +989,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       label: const Text('Reload'),
                       onPressed: videoId == null
                           ? null
-                          : () => ref.invalidate(videoDetailsProvider(videoId)),
+                          : () {
+                              ref.read(youtubeServiceProvider).invalidateVideoDetails(videoId);
+                              ref.invalidate(videoDetailsProvider(videoId));
+                            },
                     ),
                   ],
                 ),
@@ -1041,6 +1080,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         children: [
           RepaintBoundary(
             child: Video(
+              key: _videoKey,
               controller: handler.videoController,
               controls: NoVideoControls,
               pauseUponEnteringBackgroundMode: false,
@@ -1167,6 +1207,10 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               volume: volume,
               sleepTimer: sleepTimer,
               isFullscreen: isFullscreen,
+              onDismiss: _hideControlsNow,
+              onSwipeDownUpdate: _handleSwipeDownUpdate,
+              onSwipeDownEnd: _handleSwipeDownEnd,
+              onSwipeDownCancel: _handleSwipeDownCancel,
               onMinimize: () => Navigator.of(context).maybePop(),
               onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
               onEnterPip: () => unawaited(handler.enterPip()),
@@ -1846,6 +1890,10 @@ class _VideoOverlayControls extends StatelessWidget {
     required this.volume,
     required this.sleepTimer,
     required this.isFullscreen,
+    required this.onDismiss,
+    required this.onSwipeDownUpdate,
+    required this.onSwipeDownEnd,
+    required this.onSwipeDownCancel,
     required this.onMinimize,
     required this.onToggleAudioOnly,
     required this.onEnterPip,
@@ -1864,6 +1912,10 @@ class _VideoOverlayControls extends StatelessWidget {
   final double volume;
   final SleepTimerStatus sleepTimer;
   final bool isFullscreen;
+  final VoidCallback onDismiss;
+  final GestureDragUpdateCallback onSwipeDownUpdate;
+  final GestureDragEndCallback onSwipeDownEnd;
+  final VoidCallback onSwipeDownCancel;
   final VoidCallback onMinimize;
   final VoidCallback onToggleAudioOnly;
   final VoidCallback onEnterPip;
@@ -1889,6 +1941,17 @@ class _VideoOverlayControls extends StatelessWidget {
       ),
       child: Stack(
         children: [
+          // Tapping anywhere on the backdrop immediately hides controls (0ms
+          // delay, never swallowed by double-tap seek!) while preserving swipe-down.
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onDismiss,
+              onVerticalDragUpdate: onSwipeDownUpdate,
+              onVerticalDragEnd: onSwipeDownEnd,
+              onVerticalDragCancel: onSwipeDownCancel,
+            ),
+          ),
           // Top bar inside video (Minimize / Audio switch / Sleep / Quality)
           Positioned(
             top: 4,

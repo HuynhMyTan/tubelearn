@@ -70,6 +70,7 @@ class MusicScreen extends ConsumerWidget {
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
             ...feed.when(
+              skipLoadingOnReload: true,
               loading: () => const <Widget>[
                 SliverFillRemaining(
                   hasScrollBody: false,

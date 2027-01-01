@@ -244,15 +244,26 @@ final inPipProvider = StreamProvider<bool>((ref) async* {
 
 // --- Watch details (description, comments, related videos) ------------------
 
+final List<KeepAliveLink> _recentVideoDetailsLinks = <KeepAliveLink>[];
+
 final videoDetailsProvider =
     FutureProvider.autoDispose.family<VideoDetails, String>((ref, videoId) async {
+  // Keep up to 12 recently viewed videos cached in memory so swiping down to
+  // Home and reopening the player NEVER reloads the videos below!
+  final link = ref.keepAlive();
+  _recentVideoDetailsLinks.add(link);
+  ref.onDispose(() => _recentVideoDetailsLinks.remove(link));
+  if (_recentVideoDetailsLinks.length > 12) {
+    _recentVideoDetailsLinks.removeAt(0).close();
+  }
+
   final youtube = ref.watch(youtubeServiceProvider);
   final handler = ref.read(audioHandlerProvider);
   final active = handler.mediaItem.value;
   final fallbackTitle = active?.id == videoId ? active!.title : '';
   final fallbackChannel = active?.id == videoId ? (active!.artist ?? '') : '';
   final fallbackDuration = active?.id == videoId ? active!.duration : null;
-  final taste = ref.read(prefsProvider).buildPersonalizedQueries(maxQueries: 3);
+  final taste = ref.read(prefsProvider).buildPersonalizedQueries(maxQueries: 4);
   final details = await youtube.loadVideoDetails(
     videoId,
     fallbackTitle: fallbackTitle,
@@ -266,6 +277,19 @@ final videoDetailsProvider =
     for (final v in details.related.take(3)) v.id,
   ]);
   return details;
+});
+
+// --- Personalization fingerprint (updates feeds when taste changes) ---------
+
+final tasteFingerprintProvider = Provider<String>((ref) {
+  final searches = ref.watch(recentSearchesProvider);
+  final liked = ref.watch(likedVideosProvider);
+  final history = ref.watch(historyProvider).value ?? const <VideoItem>[];
+  return <String>[
+    searches.take(4).join('|'),
+    <String>[for (final v in history.take(4)) v.id].join('|'),
+    '${liked.length}:${liked.isEmpty ? '' : liked.first.id}',
+  ].join('::');
 });
 
 // --- Home & Music feeds -----------------------------------------------------
@@ -290,14 +314,17 @@ final feedProvider = FutureProvider<List<VideoItem>>((ref) async {
 
 final homeCategoryFeedProvider =
     FutureProvider.family<List<VideoItem>, int>((ref, categoryIndex) async {
+  // Watch user's taste fingerprint so For You & all categories auto-update
+  // whenever the user searches, listens to new songs, or likes videos!
+  ref.watch(tasteFingerprintProvider);
   final youtube = ref.watch(youtubeServiceProvider);
   final prefs = ref.read(prefsProvider);
+  final taste = prefs.buildPersonalizedQueries(maxQueries: 5);
+  final recentIds = <String>{
+    for (final v in prefs.watchHistory.take(8)) v.id,
+  };
   final VideoPage page;
   if (categoryIndex == 0) {
-    final taste = prefs.buildPersonalizedQueries(maxQueries: 4);
-    final recentIds = <String>{
-      for (final v in prefs.watchHistory.take(8)) v.id,
-    };
     page = await youtube.loadHomeFeed(
       tasteQueries: taste,
       recentlyWatchedIds: recentIds,
@@ -305,7 +332,12 @@ final homeCategoryFeedProvider =
   } else {
     final category = AppConstants.homeCategories[
         categoryIndex.clamp(0, AppConstants.homeCategories.length - 1)];
-    page = await youtube.loadCategoryFeed(category.queries);
+    page = await youtube.loadCategoryFeed(
+      category.queries,
+      categoryHint: category.label,
+      tasteQueries: taste,
+      recentlyWatchedIds: recentIds,
+    );
   }
   youtube.prefetchStreams(<String>[for (final v in page.items.take(2)) v.id]);
   return page.items;
@@ -313,10 +345,21 @@ final homeCategoryFeedProvider =
 
 final musicCategoryFeedProvider =
     FutureProvider.family<List<VideoItem>, int>((ref, categoryIndex) async {
+  ref.watch(tasteFingerprintProvider);
   final youtube = ref.watch(youtubeServiceProvider);
+  final prefs = ref.read(prefsProvider);
+  final taste = prefs.buildPersonalizedQueries(maxQueries: 5);
+  final recentIds = <String>{
+    for (final v in prefs.watchHistory.take(8)) v.id,
+  };
   final category = AppConstants.musicCategories[
       categoryIndex.clamp(0, AppConstants.musicCategories.length - 1)];
-  final page = await youtube.loadCategoryFeed(category.queries);
+  final page = await youtube.loadCategoryFeed(
+    category.queries,
+    categoryHint: category.label,
+    tasteQueries: taste,
+    recentlyWatchedIds: recentIds,
+  );
   youtube.prefetchStreams(<String>[for (final v in page.items.take(2)) v.id]);
   return page.items;
 });

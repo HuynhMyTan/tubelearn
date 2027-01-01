@@ -281,9 +281,9 @@ class PrefsRepository {
 
   // ------------------------------------------------ taste personalization --
 
-  /// Builds personalized discovery queries ranked by what the user watches,
-  /// likes, saves to playlists, and searches for most frequently.
-  List<String> buildPersonalizedQueries({int maxQueries = 4}) {
+  /// Builds personalized discovery queries ranked by what the user searches
+  /// for, watches, likes, and saves to playlists most frequently.
+  List<String> buildPersonalizedQueries({int maxQueries = 5}) {
     final scores = <String, int>{};
 
     void bump(String raw, int weight) {
@@ -292,16 +292,28 @@ class PrefsRepository {
       scores[clean] = (scores[clean] ?? 0) + weight;
     }
 
-    // History: recent items get extra weight
+    // Recent searches: strongest explicit intent signal!
+    final searches = recentSearches;
+    for (var i = 0; i < searches.length && i < 8; i++) {
+      bump(searches[i], 8 - (i ~/ 2));
+    }
+
+    // History: recent items get extra weight (both channel & short title topic)
     final history = watchHistory;
     for (var i = 0; i < history.length; i++) {
-      final recencyBonus = i < 8 ? 3 : (i < 20 ? 2 : 1);
+      final recencyBonus = i < 6 ? 4 : (i < 16 ? 2 : 1);
       bump(history[i].channel, recencyBonus * 2);
+      if (i < 5) {
+        final shortTopic = _compactTitleTopic(history[i].title);
+        if (shortTopic.isNotEmpty) {
+          bump(shortTopic, 5 - i);
+        }
+      }
     }
 
     // Liked videos: strong interest signal
     for (final v in likedVideos) {
-      bump(v.channel, 5);
+      bump(v.channel, 6);
     }
 
     // Custom playlists: strong interest signal
@@ -309,12 +321,6 @@ class PrefsRepository {
       for (final v in pl.items) {
         bump(v.channel, 4);
       }
-    }
-
-    // Recent searches: direct topic signal
-    final searches = recentSearches;
-    for (var i = 0; i < searches.length && i < 6; i++) {
-      bump(searches[i], 4 - (i ~/ 2));
     }
 
     if (scores.isEmpty) return const <String>[];
@@ -332,6 +338,17 @@ class PrefsRepository {
       }
     }
     return result;
+  }
+
+  static String _compactTitleTopic(String title) {
+    final cleaned = title
+        .replaceAll(RegExp(r'[\(\[\{【][^)\]}】]*[\)\]\}】]'), ' ')
+        .replaceAll(RegExp(r'\|.*$'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (cleaned.length < 3) return '';
+    final words = cleaned.split(' ');
+    return words.take(4).join(' ');
   }
 
   // ------------------------------------------------------------ helpers --

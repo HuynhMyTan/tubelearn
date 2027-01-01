@@ -51,6 +51,7 @@ class YoutubeService {
   final Map<String, _CachedStreams> _streamCache = <String, _CachedStreams>{};
   final Map<String, Future<ResolvedStreams>> _inFlightStreams =
       <String, Future<ResolvedStreams>>{};
+  final Map<String, VideoDetails> _detailsCache = <String, VideoDetails>{};
 
   static const Duration _cacheTtl = Duration(minutes: 25);
 
@@ -171,45 +172,76 @@ class YoutubeService {
     return VideoPage._(merged, primaryList);
   }
 
-  /// Personalized YouTube-style Home feed blending the user's top channels,
-  /// artists, and topics with fresh official videos.
+  /// Personalized YouTube-style Home feed ("For You") blending the user's recent
+  /// searches, watch history, liked videos, and broad fresh discovery.
   Future<VideoPage> loadHomeFeed({
     List<String> tasteQueries = const <String>[],
     Set<String> recentlyWatchedIds = const <String>{},
   }) async {
     if (tasteQueries.isNotEmpty) {
       final queries = <String>[
-        for (final t in tasteQueries.take(3)) '$t official',
-        for (final t in tasteQueries.take(2)) t,
+        for (final t in tasteQueries.take(3)) t,
+        if (tasteQueries.isNotEmpty) '${tasteQueries.first} official music video',
       ];
       final buckets = await Future.wait<List<VideoItem>>(
-        <Future<List<VideoItem>>>[for (final q in queries.take(4)) _safeSearchItems(q)],
+        <Future<List<VideoItem>>>[
+          for (final q in queries.take(4)) _safeSearchItems(q),
+        ],
       );
       final personalized = interleaveDiverse(
         buckets,
         excludeIds: recentlyWatchedIds,
-        maxPerChannel: 3,
+        maxPerChannel: 2,
         maxTotal: 30,
-        filterOutRemixesAndMixes: true,
+        filterOutRemixesAndMixes: false,
       );
       if (personalized.length >= 6) {
         return VideoPage._(personalized, null);
       }
     }
-    return loadCategoryFeed(AppConstants.feedQueries);
+    return loadCategoryFeed(
+      AppConstants.feedQueries,
+      tasteQueries: tasteQueries,
+      recentlyWatchedIds: recentlyWatchedIds,
+    );
   }
 
-  Future<VideoPage> loadCategoryFeed(List<String> queries) async {
+  /// Loads any category feed (Home tabs or Music mood tabs), blending the
+  /// category's topic with the user's personal searches and listening history.
+  Future<VideoPage> loadCategoryFeed(
+    List<String> queries, {
+    String? categoryHint,
+    List<String> tasteQueries = const <String>[],
+    Set<String> recentlyWatchedIds = const <String>{},
+  }) async {
     Object? lastError;
-    if (queries.length >= 2) {
+    final blendedQueries = <String>[];
+    if (queries.isNotEmpty) blendedQueries.add(queries[0]);
+    if (tasteQueries.isNotEmpty) {
+      final hint = (categoryHint ?? '').trim();
+      final topTaste = tasteQueries.first.trim();
+      if (hint.isNotEmpty &&
+          hint.toLowerCase() != 'for you' &&
+          !topTaste.toLowerCase().contains(hint.toLowerCase())) {
+        blendedQueries.add('$topTaste $hint');
+      } else {
+        blendedQueries.add(topTaste);
+      }
+    }
+    if (queries.length >= 2) blendedQueries.add(queries[1]);
+    if (tasteQueries.length >= 2) {
+      blendedQueries.add(tasteQueries[1]);
+    }
+
+    if (blendedQueries.length >= 2) {
       try {
         final results = await Future.wait<List<VideoItem>>(<Future<List<VideoItem>>>[
-          _safeSearchItems(queries[0]),
-          _safeSearchItems(queries[1]),
+          for (final q in blendedQueries.take(3)) _safeSearchItems(q),
         ]);
         final combined = interleaveDiverse(
           results,
-          maxPerChannel: 3,
+          excludeIds: recentlyWatchedIds,
+          maxPerChannel: 2,
           maxTotal: 30,
         );
         if (combined.isNotEmpty) {
@@ -259,17 +291,29 @@ class YoutubeService {
 
   // --------------------------------------------------- details & discovery --
 
+  void invalidateVideoDetails(String videoId) {
+    _detailsCache.remove(videoId);
+  }
+
   /// Resiliently fetches video metadata, comments, and **20–30 rich related
-  /// videos/songs**. Even if YouTube's watch-page scrape fails for metadata or
-  /// comments, related recommendations ALWAYS succeed using [fallbackTitle] &
-  /// [fallbackChannel]!
+  /// videos/songs**. Results are cached in memory so minimizing the player to
+  /// Home and returning NEVER reloads the recommended list below the video.
   Future<VideoDetails> loadVideoDetails(
     String videoId, {
     String fallbackTitle = '',
     String fallbackChannel = '',
     Duration? fallbackDuration,
     List<String> userTaste = const <String>[],
+    bool forceRefresh = false,
   }) async {
+    if (!forceRefresh) {
+      final cached = _detailsCache[videoId];
+      if (cached != null && cached.related.isNotEmpty) {
+        return cached;
+      }
+    } else {
+      _detailsCache.remove(videoId);
+    }
     // 1. Try fetching watch page metadata (non-fatal if YouTube changes HTML!)
     yt.Video? ytVideo;
     try {
@@ -370,7 +414,7 @@ class YoutubeService {
       diverseRelated = <VideoItem>[...diverseRelated, ...unrestricted];
     }
 
-    return VideoDetails(
+    final details = VideoDetails(
       video: item,
       description: ytVideo?.description ?? '',
       likeCount: ytVideo?.engagement.likeCount,
@@ -378,6 +422,13 @@ class YoutubeService {
       comments: commentsResult.comments,
       totalComments: commentsResult.total,
     );
+    if (diverseRelated.isNotEmpty) {
+      if (_detailsCache.length >= 20) {
+        _detailsCache.remove(_detailsCache.keys.first);
+      }
+      _detailsCache[videoId] = details;
+    }
+    return details;
   }
 
   Future<List<VideoItem>> _safeRelatedVideos(yt.Video video) async {
