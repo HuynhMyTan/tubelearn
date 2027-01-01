@@ -208,7 +208,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
     return ListView.builder(
       controller: _scroll,
-      cacheExtent: 700,
+      scrollCacheExtent: const ScrollCacheExtent.pixels(700),
       itemCount: state.items.length + (state.loadingMore ? 1 : 0),
       itemBuilder: (context, index) {
         if (index >= state.items.length) {

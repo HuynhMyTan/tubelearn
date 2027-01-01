@@ -66,7 +66,7 @@ class MusicScreen extends ConsumerWidget {
       body: RefreshIndicator(
         onRefresh: refresh,
         child: CustomScrollView(
-          cacheExtent: 700,
+          scrollCacheExtent: const ScrollCacheExtent.pixels(700),
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
             ...feed.when(

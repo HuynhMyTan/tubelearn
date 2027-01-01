@@ -301,7 +301,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         body: Transform.translate(
           offset: Offset(0, _dragDownOffset),
           child: CustomScrollView(
-            cacheExtent: 700,
+            scrollCacheExtent: const ScrollCacheExtent.pixels(700),
             slivers: [
               if (_noticeBanner != null)
                 SliverToBoxAdapter(
@@ -442,7 +442,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             // Scrollable YouTube Watch content underneath
             Expanded(
               child: CustomScrollView(
-                cacheExtent: 700,
+                scrollCacheExtent: const ScrollCacheExtent.pixels(700),
                 slivers: [
                 // Title + expandable "...more" description trigger
                 SliverToBoxAdapter(

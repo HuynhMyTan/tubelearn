@@ -50,7 +50,7 @@ class LibraryScreen extends ConsumerWidget {
         ],
       ),
       body: CustomScrollView(
-        cacheExtent: 700,
+        scrollCacheExtent: const ScrollCacheExtent.pixels(700),
         slivers: [
           // --- History horizontal shelf ---
           SliverToBoxAdapter(
