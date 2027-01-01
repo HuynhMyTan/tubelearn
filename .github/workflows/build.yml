@@ -82,3 +82,20 @@ jobs:
           name: tubelearn-ios-unsigned-ipa
           path: app-unsigned.ipa
           if-no-files-found: error
+
+      # iOS Simulator .app bundle zipped for browser testing on Appetize.io
+      - name: Build iOS Simulator
+        run: flutter build ios --simulator --no-codesign
+
+      - name: Package iOS Simulator zip
+        run: |
+          set -euo pipefail
+          rm -f Runner-simulator.zip
+          (cd build/ios/iphonesimulator && zip -qry "$GITHUB_WORKSPACE/Runner-simulator.zip" Runner.app)
+          ls -lh Runner-simulator.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tubelearn-ios-simulator
+          path: Runner-simulator.zip
+          if-no-files-found: error
