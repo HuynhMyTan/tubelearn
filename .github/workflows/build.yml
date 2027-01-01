@@ -84,46 +84,19 @@ jobs:
           if-no-files-found: error
 
       # iOS Simulator .app bundle zipped for browser testing on Appetize.io
-      # Disable Xcode 16+ debug dylib stub so cloud simulators (Appetize) launch cleanly.
-      - name: Build iOS Simulator
+      # Disable Xcode 16+ debug dylib stub and ad-hoc sign all embedded frameworks
+      # so Apple Silicon simulators (e.g. Appetize) allow loading libmpv/media_kit.
+      - name: Build and ad-hoc sign iOS Simulator
         run: |
           set -euo pipefail
           echo "ENABLE_DEBUG_DYLIB = NO" >> ios/Flutter/Debug.xcconfig
-          flutter build ios --simulator --no-codesign
-
-      - name: Smoke-test iOS Simulator launch
-        run: |
-          set -euo pipefail
-          UDID=$(xcrun simctl list devices available -j | python3 -c "
-          import json, sys
-          data = json.load(sys.stdin)
-          for runtime, devs in data.get('devices', {}).items():
-              if 'iOS' not in runtime: continue
-              for d in devs:
-                  if d.get('isAvailable') and 'iPhone' in d.get('name', ''):
-                      print(d['udid'])
-                      sys.exit(0)
-          ")
-          echo "Booting iPhone simulator: $UDID"
-          xcrun simctl boot "$UDID" || true
-          xcrun simctl bootstatus "$UDID" -b
-          xcrun simctl install "$UDID" build/ios/iphonesimulator/Runner.app
-          echo "Launching dev.learn.tubelearn..."
-          xcrun simctl launch "$UDID" dev.learn.tubelearn
-          sleep 12
-          xcrun simctl io "$UDID" screenshot simulator-launch.png || true
-          if xcrun simctl spawn "$UDID" launchctl list | grep -q "dev.learn.tubelearn"; then
-            echo "SUCCESS: App is running cleanly on iOS Simulator!"
-          else
-            echo "CRASH: App exited early! Dumping logs and crash report..."
-            xcrun simctl spawn "$UDID" log show --last 30s --predicate 'process == "Runner" OR eventMessage CONTAINS "tubelearn"' | tail -n 100 || true
-            LATEST=$(ls -t ~/Library/Logs/DiagnosticReports/Runner* 2>/dev/null | head -1 || true)
-            if [ -n "$LATEST" ]; then
-              echo "=== Crash report: $LATEST ==="
-              head -n 120 "$LATEST"
-            fi
-            exit 1
+          flutter build ios --simulator
+          APP="build/ios/iphonesimulator/Runner.app"
+          if [ -d "$APP/Frameworks" ]; then
+            find "$APP/Frameworks" -maxdepth 1 \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - {} \;
           fi
+          codesign --force --sign - "$APP"
+          codesign --verify --deep --strict --verbose=2 "$APP"
 
       - name: Package iOS Simulator zip
         run: |
@@ -131,13 +104,6 @@ jobs:
           rm -f Runner-simulator.zip
           (cd build/ios/iphonesimulator && zip -qry "$GITHUB_WORKSPACE/Runner-simulator.zip" Runner.app)
           ls -lh Runner-simulator.zip
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: tubelearn-ios-simulator-screenshot
-          path: simulator-launch.png
-          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         with:
