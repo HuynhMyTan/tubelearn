@@ -174,15 +174,22 @@ void main() {
       expect(artists, contains('Hngle'));
     });
 
-    test('buildDiscoveryQueries targets Official MVs and avoids ballad mixes', () {
+    test('buildDiscoveryQueries targets diverse multi-artist Official MVs without locking to one singer', () {
       final queries = YoutubeService.buildDiscoveryQueries(
         title: 'Hngle - Tìm em ft. Bảo Anh | Official Music Video',
         channel: 'HNGLE / hưng lê',
         isMusic: true,
         userTaste: const <String>[],
       );
-      expect(queries, contains('HNGLE official music video'));
-      expect(queries, contains('Bảo Anh official music video'));
+      expect(queries.length, 4);
+      expect(
+        queries.every((q) => q.toLowerCase().contains('official')),
+        isTrue,
+      );
+      expect(
+        queries.any((q) => q.toLowerCase().contains('hngle')),
+        isFalse,
+      );
       expect(
         queries.any((q) => q.toLowerCase().contains('tuyển chọn')),
         isFalse,

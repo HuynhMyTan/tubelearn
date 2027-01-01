@@ -50,6 +50,7 @@ class LibraryScreen extends ConsumerWidget {
         ],
       ),
       body: CustomScrollView(
+        cacheExtent: 700,
         slivers: [
           // --- History horizontal shelf ---
           SliverToBoxAdapter(
@@ -119,6 +120,8 @@ class LibraryScreen extends ConsumerWidget {
                                     child: CachedNetworkImage(
                                       imageUrl: video.thumbnailUrl,
                                       fit: BoxFit.cover,
+                                      memCacheWidth: 320,
+                                      fadeInDuration: const Duration(milliseconds: 100),
                                       errorWidget: (context, url, error) =>
                                           ColoredBox(
                                         color: theme
@@ -245,6 +248,8 @@ class LibraryScreen extends ConsumerWidget {
                             CachedNetworkImage(
                               imageUrl: playlist.coverUrl!,
                               fit: BoxFit.cover,
+                              memCacheWidth: 240,
+                              fadeInDuration: const Duration(milliseconds: 100),
                               errorWidget: (context, url, error) => ColoredBox(
                                 color: theme.colorScheme.surfaceContainerHigh,
                                 child: const Icon(Icons.playlist_play_rounded),
@@ -380,6 +385,8 @@ class LibraryScreen extends ConsumerWidget {
                       child: CachedNetworkImage(
                         imageUrl: dl.video.thumbnailUrl,
                         fit: BoxFit.cover,
+                        memCacheWidth: 240,
+                        fadeInDuration: const Duration(milliseconds: 100),
                         errorWidget: (context, url, error) => ColoredBox(
                           color: theme.colorScheme.surfaceContainerHigh,
                         ),

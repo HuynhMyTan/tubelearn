@@ -230,6 +230,12 @@ final speedProvider = StreamProvider.autoDispose<double>((ref) async* {
   yield* player.stream.rate;
 });
 
+final volumeProvider = StreamProvider.autoDispose<double>((ref) async* {
+  final player = ref.watch(audioHandlerProvider).player;
+  yield player.state.volume;
+  yield* player.stream.volume;
+});
+
 final inPipProvider = StreamProvider<bool>((ref) async* {
   final pip = ref.watch(pipControllerProvider);
   yield pip.inPip;

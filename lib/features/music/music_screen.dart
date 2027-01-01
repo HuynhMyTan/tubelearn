@@ -38,38 +38,37 @@ class MusicScreen extends ConsumerWidget {
     }
 
     return Scaffold(
+      appBar: AppBar(
+        title: const HmtLogo(subtitle: 'Music'),
+        actions: [
+          IconButton(
+            tooltip: 'Search music',
+            icon: const Icon(Icons.search),
+            onPressed: () => unawaited(
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SearchScreen()),
+              ),
+            ),
+          ),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(46),
+          child: CategoryChipBar(
+            labels: <String>[
+              for (final c in AppConstants.musicCategories) c.label,
+            ],
+            selectedIndex: categoryIndex,
+            onSelected: (i) =>
+                ref.read(musicCategoryIndexProvider.notifier).select(i),
+          ),
+        ),
+      ),
       body: RefreshIndicator(
         onRefresh: refresh,
         child: CustomScrollView(
+          cacheExtent: 700,
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
-            SliverAppBar(
-              floating: true,
-              snap: true,
-              title: const HmtLogo(subtitle: 'Music'),
-              actions: [
-                IconButton(
-                  tooltip: 'Search music',
-                  icon: const Icon(Icons.search),
-                  onPressed: () => unawaited(
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(builder: (_) => const SearchScreen()),
-                    ),
-                  ),
-                ),
-              ],
-              bottom: PreferredSize(
-                preferredSize: const Size.fromHeight(46),
-                child: CategoryChipBar(
-                  labels: <String>[
-                    for (final c in AppConstants.musicCategories) c.label,
-                  ],
-                  selectedIndex: categoryIndex,
-                  onSelected: (i) =>
-                      ref.read(musicCategoryIndexProvider.notifier).select(i),
-                ),
-              ),
-            ),
             ...feed.when(
               loading: () => const <Widget>[
                 SliverFillRemaining(

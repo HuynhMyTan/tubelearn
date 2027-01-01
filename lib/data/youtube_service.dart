@@ -161,9 +161,10 @@ class YoutubeService {
     final diverseExtras = interleaveDiverse(
       <List<VideoItem>>[primaryItems.skip(12).toList(), ...extraBuckets],
       excludeIds: seenIds,
-      maxPerChannel: 3,
+      maxPerChannel: 1,
       maxTotal: 35,
       filterOutRemixesAndMixes: !allowRemixOrMix,
+      preferOfficialMvs: !allowRemixOrMix,
     );
     merged.addAll(diverseExtras);
 
@@ -327,28 +328,46 @@ class YoutubeService {
 
     final currentSig = normalizeSongTitle(title);
 
-    // First pass: strict official single-song filter (no remixes, no compilations)
+    // First pass: broad multi-artist Official MVs (max 1 song per channel so NO
+    // single artist dominates; filters out remixes and long compilation mixes).
+    final buckets = isMusic
+        ? <List<VideoItem>>[...searchBuckets, nativeRelated]
+        : <List<VideoItem>>[nativeRelated, ...searchBuckets];
+
     var diverseRelated = interleaveDiverse(
-      <List<VideoItem>>[nativeRelated, ...searchBuckets],
+      buckets,
       excludeIds: <String>{videoId},
       excludeTitleSignature: currentSig,
-      maxPerChannel: isMusic ? 3 : 2,
+      maxPerChannel: isMusic ? 1 : 2,
       maxTotal: 30,
       filterOutRemixesAndMixes: isMusic && !allowRemixOrMix,
       preferOfficialMvs: isMusic && !allowRemixOrMix,
     );
 
-    // Safety fallback if strict filter returned very few items
-    if (diverseRelated.length < 8) {
+    // Safety fallback if strict 1-per-channel filter returned very few items
+    if (diverseRelated.length < 10) {
       final relaxed = interleaveDiverse(
-        <List<VideoItem>>[nativeRelated, ...searchBuckets],
+        buckets,
         excludeIds: <String>{videoId, for (final v in diverseRelated) v.id},
         excludeTitleSignature: currentSig,
-        maxPerChannel: 4,
+        maxPerChannel: 2,
+        maxTotal: 25 - diverseRelated.length,
+        filterOutRemixesAndMixes: isMusic && !allowRemixOrMix,
+        preferOfficialMvs: isMusic && !allowRemixOrMix,
+      );
+      diverseRelated = <VideoItem>[...diverseRelated, ...relaxed];
+    }
+
+    if (diverseRelated.length < 8) {
+      final unrestricted = interleaveDiverse(
+        buckets,
+        excludeIds: <String>{videoId, for (final v in diverseRelated) v.id},
+        excludeTitleSignature: currentSig,
+        maxPerChannel: 3,
         maxTotal: 25 - diverseRelated.length,
         filterOutRemixesAndMixes: false,
       );
-      diverseRelated = <VideoItem>[...diverseRelated, ...relaxed];
+      diverseRelated = <VideoItem>[...diverseRelated, ...unrestricted];
     }
 
     return VideoDetails(
@@ -507,9 +526,9 @@ class YoutubeService {
     return artists;
   }
 
-  /// Builds targeted, Official-MV-focused discovery queries so music playback
-  /// recommends real official singles by the same artist, featured artists,
-  /// and similar artists — NOT random ballad compilations or remixes.
+  /// Builds broad, multi-artist Official MV discovery queries so music
+  /// recommendations pull from MANY different singers without favoring any
+  /// single artist — while still avoiding remixes and long ballad mixes.
   static List<String> buildDiscoveryQueries({
     required String title,
     required String channel,
@@ -518,35 +537,37 @@ class YoutubeService {
   }) {
     final queries = <String>[];
     final mainArtist = _cleanArtistName(channel);
-    final titleArtists = extractArtistsFromTitle(title);
 
     if (isMusic) {
-      if (mainArtist.isNotEmpty) {
-        queries.add('$mainArtist official music video');
-      }
-      for (final featured in titleArtists) {
-        if (featured.toLowerCase() != mainArtist.toLowerCase()) {
-          queries.add('$featured official music video');
-          break;
-        }
-      }
       final isVietnamese = _looksVietnamese('$title $channel');
-      if (userTaste.isNotEmpty) {
-        final topTaste = _cleanArtistName(userTaste.first);
-        if (topTaste.isNotEmpty &&
-            topTaste.toLowerCase() != mainArtist.toLowerCase()) {
-          queries.add('$topTaste official music video');
+      if (isVietnamese) {
+        queries.addAll(const <String>[
+          'vpop official music video',
+          'nhac tre official mv moi nhat',
+          'official music video nhac viet hay',
+          'top vpop official mv',
+        ]);
+      } else {
+        queries.addAll(const <String>[
+          'official music video popular songs',
+          'top hits official music video',
+          'new official music video',
+          'pop official music video',
+        ]);
+      }
+      // Rotate query order based on current title hash so every video shows
+      // a fresh mix of Official MVs from different artists.
+      if (queries.length > 1 && title.isNotEmpty) {
+        final shift = title.hashCode.abs() % queries.length;
+        if (shift > 0) {
+          final rotated = <String>[
+            ...queries.skip(shift),
+            ...queries.take(shift),
+          ];
+          queries
+            ..clear()
+            ..addAll(rotated);
         }
-      }
-      if (queries.length < 3) {
-        queries.add(
-          isVietnamese
-              ? 'vpop official music video moi nhat'
-              : 'official music video popular songs',
-        );
-      }
-      if (queries.length < 4 && isVietnamese) {
-        queries.add('nhac tre official mv');
       }
     } else {
       if (mainArtist.isNotEmpty) {

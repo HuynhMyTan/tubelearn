@@ -48,21 +48,24 @@ class VideoCard extends StatelessWidget {
         onDownload != null ||
         onToggleLike != null;
 
-    return InkWell(
-      onTap: onTap,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          AspectRatio(
-            aspectRatio: 16 / 9,
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                CachedNetworkImage(
-                  imageUrl: video.feedThumbnailUrl,
-                  fit: BoxFit.cover,
-                  placeholder: (context, url) =>
-                      ColoredBox(color: theme.colorScheme.surfaceContainerHigh),
+    return RepaintBoundary(
+      child: InkWell(
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            AspectRatio(
+              aspectRatio: 16 / 9,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  CachedNetworkImage(
+                    imageUrl: video.feedThumbnailUrl,
+                    fit: BoxFit.cover,
+                    memCacheWidth: 720,
+                    fadeInDuration: const Duration(milliseconds: 120),
+                    placeholder: (context, url) =>
+                        ColoredBox(color: theme.colorScheme.surfaceContainerHigh),
                   errorWidget: (context, url, error) => ColoredBox(
                     color: theme.colorScheme.surfaceContainerHigh,
                     child: const Icon(Icons.broken_image_outlined, size: 32),
@@ -236,6 +239,7 @@ class VideoCard extends StatelessWidget {
           ),
         ],
       ),
+    ),
     );
   }
 }

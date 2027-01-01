@@ -50,10 +50,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   bool _holding2x = false;
   double _speedBeforeHold = 1.0;
 
-  // Swipe brightness (0.2..1.0) & volume (0..100)
-  double _brightness = 1.0;
-  String? _gestureHudText;
-  IconData? _gestureHudIcon;
+  // Interactive YouTube-style swipe-down to minimize
+  double _dragDownOffset = 0.0;
 
   // SponsorBlock / Sleep timer toast notice
   String? _noticeBanner;
@@ -61,7 +59,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
   Timer? _hideControlsTimer;
   Timer? _seekFeedbackTimer;
-  Timer? _gestureHudTimer;
   Timer? _noticeTimer;
 
   @override
@@ -83,7 +80,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   void dispose() {
     _hideControlsTimer?.cancel();
     _seekFeedbackTimer?.cancel();
-    _gestureHudTimer?.cancel();
     _noticeTimer?.cancel();
     unawaited(_noticeSub?.cancel());
     if (_holding2x) {
@@ -143,44 +139,29 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     unawaited(ref.read(audioHandlerProvider).setSpeed(_speedBeforeHold));
   }
 
-  void _handleVerticalDrag({required bool isRightSide, required double deltaDy}) {
-    final change = -deltaDy / 180;
-    if (isRightSide) {
-      final handler = ref.read(audioHandlerProvider);
-      final nextVol = (handler.volume + change * 100).clamp(0.0, 100.0);
-      unawaited(handler.setVolume(nextVol));
-      _showGestureHud(
-        nextVol < 1
-            ? Icons.volume_off_rounded
-            : nextVol < 50
-                ? Icons.volume_down_rounded
-                : Icons.volume_up_rounded,
-        '${nextVol.round()}%',
-      );
-    } else {
-      final nextBright = (_brightness + change).clamp(0.2, 1.0);
-      setState(() => _brightness = nextBright);
-      _showGestureHud(
-        Icons.brightness_6_rounded,
-        '${(nextBright * 100).round()}%',
-      );
+  void _handleSwipeDownUpdate(DragUpdateDetails details) {
+    final next = (_dragDownOffset + details.delta.dy).clamp(0.0, 260.0);
+    if (next != _dragDownOffset) {
+      setState(() => _dragDownOffset = next);
     }
   }
 
-  void _showGestureHud(IconData icon, String label) {
-    _gestureHudTimer?.cancel();
-    setState(() {
-      _gestureHudIcon = icon;
-      _gestureHudText = label;
-    });
-    _gestureHudTimer = Timer(const Duration(milliseconds: 800), () {
-      if (mounted) {
-        setState(() {
-          _gestureHudText = null;
-          _gestureHudIcon = null;
-        });
-      }
-    });
+  void _handleSwipeDownEnd(DragEndDetails details) {
+    final velocity = details.primaryVelocity ?? 0.0;
+    final shouldDismiss = _dragDownOffset >= 85.0 || velocity > 420.0;
+    setState(() => _dragDownOffset = 0.0);
+    if (!shouldDismiss) return;
+    if (_fullscreen) {
+      unawaited(_setFullscreen(false));
+    } else {
+      unawaited(Navigator.of(context).maybePop());
+    }
+  }
+
+  void _handleSwipeDownCancel() {
+    if (_dragDownOffset != 0.0) {
+      setState(() => _dragDownOffset = 0.0);
+    }
   }
 
   Future<void> _setFullscreen(bool enter) async {
@@ -220,6 +201,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final audioOnly = ref.watch(audioOnlyProvider).value ?? false;
     final repeatMode = ref.watch(repeatModeProvider).value ?? PlaybackRepeatMode.off;
     final speed = ref.watch(speedProvider).value ?? 1.0;
+    final volume = ref.watch(volumeProvider).value ?? handler.volume;
     final activePlaylist = ref.watch(activePlaylistProvider).value;
     final hasUserQueue = ref.watch(hasUserQueueProvider).value ?? false;
     final sleepTimer = ref.watch(sleepTimerProvider).value ?? SleepTimerStatus.off;
@@ -280,6 +262,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               error: error,
               quality: quality,
               audioOnly: audioOnly,
+              volume: volume,
               sleepTimer: sleepTimer,
               isFullscreen: true,
             ),
@@ -315,58 +298,69 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             ),
           ],
         ),
-        body: CustomScrollView(
-          slivers: [
-            if (_noticeBanner != null)
+        body: Transform.translate(
+          offset: Offset(0, _dragDownOffset),
+          child: CustomScrollView(
+            cacheExtent: 700,
+            slivers: [
+              if (_noticeBanner != null)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                    child: _NoticePill(text: _noticeBanner!),
+                  ),
+                ),
               SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
-                  child: _NoticePill(text: _noticeBanner!),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onVerticalDragUpdate: _handleSwipeDownUpdate,
+                  onVerticalDragEnd: _handleSwipeDownEnd,
+                  onVerticalDragCancel: _handleSwipeDownCancel,
+                  child: _MusicNowPlayingSection(
+                    item: item,
+                    handler: handler,
+                    playing: playing,
+                    busy: busy,
+                    error: error,
+                    isLiked: isLiked,
+                    repeatMode: repeatMode,
+                    onToggleLike: currentVideo == null
+                        ? null
+                        : () => unawaited(toggleLikeVideo(context, ref, currentVideo)),
+                  ),
                 ),
               ),
-            SliverToBoxAdapter(
-              child: _MusicNowPlayingSection(
-                item: item,
-                handler: handler,
-                playing: playing,
-                busy: busy,
-                error: error,
-                isLiked: isLiked,
-                repeatMode: repeatMode,
-                onToggleLike: currentVideo == null
-                    ? null
-                    : () => unawaited(toggleLikeVideo(context, ref, currentVideo)),
+              SliverToBoxAdapter(
+                child: _ActionPillRow(
+                  isLiked: isLiked,
+                  isDownloaded: isDownloaded,
+                  downloadProgress: downloadProgress,
+                  audioOnly: true,
+                  quality: quality,
+                  speed: speed,
+                  volume: volume,
+                  repeatMode: repeatMode,
+                  sleepTimer: sleepTimer,
+                  onToggleLike: currentVideo == null
+                      ? null
+                      : () => unawaited(toggleLikeVideo(context, ref, currentVideo)),
+                  onSaveToPlaylist: currentVideo == null
+                      ? null
+                      : () => showSaveToPlaylistSheet(context, ref, currentVideo),
+                  onDownload: currentVideo == null
+                      ? null
+                      : () => showDownloadSheet(context, ref, currentVideo),
+                  onToggleAudioOnly: () => unawaited(handler.setAudioOnly(false)),
+                  onPickVolume: () => _showVolumeSheet(context, handler),
+                  onPickQuality: quality.heights.isEmpty
+                      ? null
+                      : () => _showQualitySheet(context, handler, quality),
+                  onPickSpeed: () => _showSpeedSheet(context, handler, speed),
+                  onPickSleepTimer: () =>
+                      _showSleepTimerSheet(context, handler, sleepTimer),
+                  onCycleRepeat: handler.cyclePlaybackRepeatMode,
+                ),
               ),
-            ),
-            SliverToBoxAdapter(
-              child: _ActionPillRow(
-                isLiked: isLiked,
-                isDownloaded: isDownloaded,
-                downloadProgress: downloadProgress,
-                audioOnly: true,
-                quality: quality,
-                speed: speed,
-                repeatMode: repeatMode,
-                sleepTimer: sleepTimer,
-                onToggleLike: currentVideo == null
-                    ? null
-                    : () => unawaited(toggleLikeVideo(context, ref, currentVideo)),
-                onSaveToPlaylist: currentVideo == null
-                    ? null
-                    : () => showSaveToPlaylistSheet(context, ref, currentVideo),
-                onDownload: currentVideo == null
-                    ? null
-                    : () => showDownloadSheet(context, ref, currentVideo),
-                onToggleAudioOnly: () => unawaited(handler.setAudioOnly(false)),
-                onPickQuality: quality.heights.isEmpty
-                    ? null
-                    : () => _showQualitySheet(context, handler, quality),
-                onPickSpeed: () => _showSpeedSheet(context, handler, speed),
-                onPickSleepTimer: () =>
-                    _showSleepTimerSheet(context, handler, sleepTimer),
-                onCycleRepeat: handler.cyclePlaybackRepeatMode,
-              ),
-            ),
             if (activePlaylist != null)
               ..._buildQueueSlivers(
                 context: context,
@@ -401,8 +395,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 hasUserQueue: hasUserQueue && queue.length > 1,
               ),
             ],
-            const SliverToBoxAdapter(child: SizedBox(height: 28)),
-          ],
+              const SliverToBoxAdapter(child: SizedBox(height: 28)),
+            ],
+          ),
         ),
       );
     }
@@ -418,33 +413,37 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     ].join(' • ');
 
     return Scaffold(
-      body: Column(
-        children: [
-          // Pinned edge-to-edge 16:9 YouTube player right below status bar
-          ColoredBox(
-            color: Colors.black,
-            child: SafeArea(
-              bottom: false,
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: _buildVideoSurface(
-                  handler: handler,
-                  playing: playing,
-                  busy: busy,
-                  error: error,
-                  quality: quality,
-                  audioOnly: false,
-                  sleepTimer: sleepTimer,
-                  isFullscreen: false,
+      body: Transform.translate(
+        offset: Offset(0, _dragDownOffset),
+        child: Column(
+          children: [
+            // Pinned edge-to-edge 16:9 YouTube player right below status bar
+            ColoredBox(
+              color: Colors.black,
+              child: SafeArea(
+                bottom: false,
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: _buildVideoSurface(
+                    handler: handler,
+                    playing: playing,
+                    busy: busy,
+                    error: error,
+                    quality: quality,
+                    audioOnly: false,
+                    volume: volume,
+                    sleepTimer: sleepTimer,
+                    isFullscreen: false,
+                  ),
                 ),
               ),
             ),
-          ),
 
-          // Scrollable YouTube Watch content underneath
-          Expanded(
-            child: CustomScrollView(
-              slivers: [
+            // Scrollable YouTube Watch content underneath
+            Expanded(
+              child: CustomScrollView(
+                cacheExtent: 700,
+                slivers: [
                 // Title + expandable "...more" description trigger
                 SliverToBoxAdapter(
                   child: InkWell(
@@ -548,6 +547,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     audioOnly: false,
                     quality: quality,
                     speed: speed,
+                    volume: volume,
                     repeatMode: repeatMode,
                     sleepTimer: sleepTimer,
                     onToggleLike: currentVideo == null
@@ -562,6 +562,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                         : () => showDownloadSheet(context, ref, currentVideo),
                     onEnterPip: () => unawaited(handler.enterPip()),
                     onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
+                    onPickVolume: () => _showVolumeSheet(context, handler),
                     onPickQuality: quality.heights.isEmpty
                         ? null
                         : () => _showQualitySheet(context, handler, quality),
@@ -663,11 +664,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     hasUserQueue: hasUserQueue && queue.length > 1,
                   ),
                 ],
-                const SliverToBoxAdapter(child: SizedBox(height: 28)),
-              ],
+                  const SliverToBoxAdapter(child: SizedBox(height: 28)),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -784,6 +786,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                         CachedNetworkImage(
                           imageUrl: q.artUri.toString(),
                           fit: BoxFit.cover,
+                          memCacheWidth: 240,
+                          fadeInDuration: const Duration(milliseconds: 100),
                           errorWidget: (context, url, error) => ColoredBox(
                             color: theme.colorScheme.surfaceContainerHighest,
                           ),
@@ -1026,31 +1030,27 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     required String? error,
     required QualityInfo quality,
     required bool audioOnly,
+    required double volume,
     required SleepTimerStatus sleepTimer,
     required bool isFullscreen,
   }) {
-    final dimAlpha = ((1.0 - _brightness) * 200).round().clamp(0, 180);
-
     return ColoredBox(
       color: Colors.black,
       child: Stack(
         fit: StackFit.expand,
         children: [
-          Video(
-            controller: handler.videoController,
-            controls: NoVideoControls,
-            pauseUponEnteringBackgroundMode: false,
-          ),
-          // Software brightness dimmer layer
-          if (dimAlpha > 0)
-            IgnorePointer(
-              child: ColoredBox(color: Color.fromARGB(dimAlpha, 0, 0, 0)),
+          RepaintBoundary(
+            child: Video(
+              controller: handler.videoController,
+              controls: NoVideoControls,
+              pauseUponEnteringBackgroundMode: false,
             ),
-          // Interactive gesture layer:
+          ),
+          // Interactive YouTube-style gesture layer:
           // - Single tap: toggle controls
           // - Double tap left/right: -10s / +10s
           // - Long press: 2x speed hold
-          // - Vertical swipe left/right: brightness / volume
+          // - Swipe down: minimize to Home (or exit fullscreen)
           Row(
             children: [
               Expanded(
@@ -1061,8 +1061,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   onLongPressStart: (_) => _startHold2x(),
                   onLongPressEnd: (_) => _endHold2x(),
                   onLongPressCancel: _endHold2x,
-                  onVerticalDragUpdate: (d) =>
-                      _handleVerticalDrag(isRightSide: false, deltaDy: d.delta.dy),
+                  onVerticalDragUpdate: _handleSwipeDownUpdate,
+                  onVerticalDragEnd: _handleSwipeDownEnd,
+                  onVerticalDragCancel: _handleSwipeDownCancel,
                 ),
               ),
               Expanded(
@@ -1073,8 +1074,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   onLongPressStart: (_) => _startHold2x(),
                   onLongPressEnd: (_) => _endHold2x(),
                   onLongPressCancel: _endHold2x,
-                  onVerticalDragUpdate: (d) =>
-                      _handleVerticalDrag(isRightSide: true, deltaDy: d.delta.dy),
+                  onVerticalDragUpdate: _handleSwipeDownUpdate,
+                  onVerticalDragEnd: _handleSwipeDownEnd,
+                  onVerticalDragCancel: _handleSwipeDownCancel,
                 ),
               ),
             ],
@@ -1111,31 +1113,6 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       ],
                     ),
                   ),
-                ),
-              ),
-            ),
-          if (_gestureHudText != null && _gestureHudIcon != null)
-            Center(
-              child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                decoration: BoxDecoration(
-                  color: const Color(0xCC000000),
-                  borderRadius: BorderRadius.circular(24),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(_gestureHudIcon, color: Colors.white, size: 20),
-                    const SizedBox(width: 8),
-                    Text(
-                      _gestureHudText!,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 14,
-                      ),
-                    ),
-                  ],
                 ),
               ),
             ),
@@ -1187,11 +1164,13 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               busy: busy,
               quality: quality,
               audioOnly: audioOnly,
+              volume: volume,
               sleepTimer: sleepTimer,
               isFullscreen: isFullscreen,
               onMinimize: () => Navigator.of(context).maybePop(),
               onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
               onEnterPip: () => unawaited(handler.enterPip()),
+              onPickVolume: () => _showVolumeSheet(context, handler),
               onInteraction: _scheduleControlsHide,
               onToggleFullscreen: () => unawaited(_setFullscreen(!isFullscreen)),
               onPickQuality: quality.heights.isEmpty
@@ -1412,6 +1391,95 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                         ),
                 ),
               ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showVolumeSheet(BuildContext context, TubeAudioHandler handler) {
+    var currentVol = handler.volume.clamp(0.0, 100.0);
+    var lastNonZero = currentVol > 0 ? currentVol : 100.0;
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) {
+        return StatefulBuilder(
+          builder: (context, setSheetState) {
+            final theme = Theme.of(context);
+            final volIcon = currentVol < 1
+                ? Icons.volume_off_rounded
+                : currentVol < 50
+                    ? Icons.volume_down_rounded
+                    : Icons.volume_up_rounded;
+            void applyVolume(double v) {
+              final clamped = v.clamp(0.0, 100.0);
+              if (clamped > 0) lastNonZero = clamped;
+              setSheetState(() => currentVol = clamped);
+              unawaited(handler.setVolume(clamped));
+            }
+
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 16, 20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(volIcon, size: 22),
+                        const SizedBox(width: 10),
+                        Text(
+                          'Volume',
+                          style: theme.textTheme.titleMedium?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const Spacer(),
+                        Text(
+                          '${currentVol.round()}%',
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                            color: YtColors.red,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        IconButton(
+                          tooltip: currentVol < 1 ? 'Unmute' : 'Mute',
+                          icon: Icon(volIcon),
+                          onPressed: () =>
+                              applyVolume(currentVol < 1 ? lastNonZero : 0.0),
+                        ),
+                        Expanded(
+                          child: Slider(
+                            value: currentVol,
+                            min: 0,
+                            max: 100,
+                            activeColor: YtColors.red,
+                            onChanged: applyVolume,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        for (final preset in const <int>[0, 25, 50, 75, 100])
+                          ChoiceChip(
+                            label: Text(preset == 0 ? 'Mute' : '$preset%'),
+                            selected: (currentVol - preset).abs() < 3,
+                            onSelected: (_) => applyVolume(preset.toDouble()),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
             );
           },
         );
@@ -1775,11 +1843,13 @@ class _VideoOverlayControls extends StatelessWidget {
     required this.busy,
     required this.quality,
     required this.audioOnly,
+    required this.volume,
     required this.sleepTimer,
     required this.isFullscreen,
     required this.onMinimize,
     required this.onToggleAudioOnly,
     required this.onEnterPip,
+    required this.onPickVolume,
     required this.onInteraction,
     required this.onToggleFullscreen,
     required this.onPickSleepTimer,
@@ -1791,11 +1861,13 @@ class _VideoOverlayControls extends StatelessWidget {
   final bool busy;
   final QualityInfo quality;
   final bool audioOnly;
+  final double volume;
   final SleepTimerStatus sleepTimer;
   final bool isFullscreen;
   final VoidCallback onMinimize;
   final VoidCallback onToggleAudioOnly;
   final VoidCallback onEnterPip;
+  final VoidCallback onPickVolume;
   final VoidCallback onInteraction;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onPickSleepTimer;
@@ -1854,6 +1926,22 @@ class _VideoOverlayControls extends StatelessWidget {
                   onPressed: onToggleAudioOnly,
                 ),
                 const SizedBox(width: 2),
+                IconButton(
+                  tooltip: 'Volume (${volume.round()}%)',
+                  icon: Icon(
+                    volume < 1
+                        ? Icons.volume_off_rounded
+                        : volume < 50
+                            ? Icons.volume_down_rounded
+                            : Icons.volume_up_rounded,
+                    size: 20,
+                    color: Colors.white,
+                  ),
+                  onPressed: () {
+                    onInteraction();
+                    onPickVolume();
+                  },
+                ),
                 IconButton(
                   tooltip: 'Picture-in-Picture',
                   icon: const Icon(
@@ -2073,6 +2161,8 @@ class _MusicNowPlayingSection extends StatelessWidget {
                         CachedNetworkImage(
                           imageUrl: item!.artUri.toString(),
                           fit: BoxFit.cover,
+                          memCacheWidth: 640,
+                          fadeInDuration: const Duration(milliseconds: 120),
                           errorWidget: (context, url, error) => ColoredBox(
                             color: theme.colorScheme.surfaceContainerHigh,
                             child: const Icon(Icons.music_note_rounded, size: 72),
@@ -2211,9 +2301,11 @@ class _ActionPillRow extends StatelessWidget {
     required this.audioOnly,
     required this.quality,
     required this.speed,
+    required this.volume,
     required this.repeatMode,
     required this.sleepTimer,
     required this.onToggleAudioOnly,
+    required this.onPickVolume,
     required this.onPickSpeed,
     required this.onPickSleepTimer,
     required this.onCycleRepeat,
@@ -2230,6 +2322,7 @@ class _ActionPillRow extends StatelessWidget {
   final bool audioOnly;
   final QualityInfo quality;
   final double speed;
+  final double volume;
   final PlaybackRepeatMode repeatMode;
   final SleepTimerStatus sleepTimer;
   final VoidCallback? onToggleLike;
@@ -2237,6 +2330,7 @@ class _ActionPillRow extends StatelessWidget {
   final VoidCallback? onDownload;
   final VoidCallback? onEnterPip;
   final VoidCallback onToggleAudioOnly;
+  final VoidCallback onPickVolume;
   final VoidCallback? onPickQuality;
   final VoidCallback onPickSpeed;
   final VoidCallback onPickSleepTimer;
@@ -2331,6 +2425,17 @@ class _ActionPillRow extends StatelessWidget {
               onTap: onEnterPip,
             ),
           ],
+          const SizedBox(width: 8),
+          pill(
+            icon: volume < 1
+                ? Icons.volume_off_rounded
+                : volume < 50
+                    ? Icons.volume_down_rounded
+                    : Icons.volume_up_rounded,
+            label: volume < 1 ? 'Muted' : 'Volume ${volume.round()}%',
+            iconColor: volume < 1 ? YtColors.red : null,
+            onTap: onPickVolume,
+          ),
           const SizedBox(width: 8),
           pill(
             icon: isDownloaded

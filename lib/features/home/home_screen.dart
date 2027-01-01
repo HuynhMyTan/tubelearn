@@ -34,47 +34,46 @@ class HomeScreen extends ConsumerWidget {
     }
 
     return Scaffold(
+      appBar: AppBar(
+        title: const HmtLogo(),
+        actions: [
+          IconButton(
+            tooltip: isDark ? 'Switch to light mode' : 'Switch to dark mode',
+            icon: Icon(
+              isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
+            ),
+            onPressed: () => unawaited(
+              ref.read(themeModeProvider.notifier).toggle(),
+            ),
+          ),
+          IconButton(
+            tooltip: 'Search',
+            icon: const Icon(Icons.search),
+            onPressed: () => unawaited(
+              Navigator.of(context).push(
+                MaterialPageRoute<void>(builder: (_) => const SearchScreen()),
+              ),
+            ),
+          ),
+        ],
+        bottom: PreferredSize(
+          preferredSize: const Size.fromHeight(46),
+          child: CategoryChipBar(
+            labels: <String>[
+              for (final c in AppConstants.homeCategories) c.label,
+            ],
+            selectedIndex: categoryIndex,
+            onSelected: (i) =>
+                ref.read(homeCategoryIndexProvider.notifier).select(i),
+          ),
+        ),
+      ),
       body: RefreshIndicator(
         onRefresh: refresh,
         child: CustomScrollView(
+          cacheExtent: 700,
           physics: const AlwaysScrollableScrollPhysics(),
           slivers: [
-            SliverAppBar(
-              floating: true,
-              snap: true,
-              title: const HmtLogo(),
-              actions: [
-                IconButton(
-                  tooltip: isDark ? 'Switch to light mode' : 'Switch to dark mode',
-                  icon: Icon(
-                    isDark ? Icons.light_mode_outlined : Icons.dark_mode_outlined,
-                  ),
-                  onPressed: () => unawaited(
-                    ref.read(themeModeProvider.notifier).toggle(),
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Search',
-                  icon: const Icon(Icons.search),
-                  onPressed: () => unawaited(
-                    Navigator.of(context).push(
-                      MaterialPageRoute<void>(builder: (_) => const SearchScreen()),
-                    ),
-                  ),
-                ),
-              ],
-              bottom: PreferredSize(
-                preferredSize: const Size.fromHeight(46),
-                child: CategoryChipBar(
-                  labels: <String>[
-                    for (final c in AppConstants.homeCategories) c.label,
-                  ],
-                  selectedIndex: categoryIndex,
-                  onSelected: (i) =>
-                      ref.read(homeCategoryIndexProvider.notifier).select(i),
-                ),
-              ),
-            ),
             ...feed.when(
               loading: () => const <Widget>[
                 SliverFillRemaining(

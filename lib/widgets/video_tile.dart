@@ -49,27 +49,30 @@ class VideoTile extends StatelessWidget {
         onDownload != null ||
         onToggleLike != null;
 
-    return InkWell(
-      onTap: onTap,
-      child: Container(
-        color: selected ? theme.colorScheme.surfaceContainerHighest : null,
-        padding: EdgeInsets.fromLTRB(12, compact ? 6 : 8, 2, compact ? 6 : 8),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            SizedBox(
-              width: compact ? 116 : 156,
-              child: AspectRatio(
-                aspectRatio: 16 / 9,
-                child: Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: CachedNetworkImage(
-                        imageUrl: video.thumbnailUrl,
-                        fit: BoxFit.cover,
-                        placeholder: (context, url) => ColoredBox(
+    return RepaintBoundary(
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          color: selected ? theme.colorScheme.surfaceContainerHighest : null,
+          padding: EdgeInsets.fromLTRB(12, compact ? 6 : 8, 2, compact ? 6 : 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              SizedBox(
+                width: compact ? 116 : 156,
+                child: AspectRatio(
+                  aspectRatio: 16 / 9,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: CachedNetworkImage(
+                          imageUrl: video.thumbnailUrl,
+                          fit: BoxFit.cover,
+                          memCacheWidth: 360,
+                          fadeInDuration: const Duration(milliseconds: 120),
+                          placeholder: (context, url) => ColoredBox(
                           color: theme.colorScheme.surfaceContainerHigh,
                         ),
                         errorWidget: (context, url, error) => ColoredBox(
@@ -245,6 +248,7 @@ class VideoTile extends StatelessWidget {
           ],
         ),
       ),
+    ),
     );
   }
 }

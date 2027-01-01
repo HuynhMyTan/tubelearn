@@ -26,11 +26,7 @@ void playSingleVideo(
   } else if (audioOnly != null) {
     unawaited(handler.setAudioOnly(audioOnly));
   }
-  unawaited(
-    navigator.push(
-      MaterialPageRoute<void>(builder: (_) => const PlayerScreen()),
-    ),
-  );
+  unawaited(navigator.push(_buildPlayerRoute()));
 }
 
 /// Starts playing `items[index]` (with the whole list as the queue) and opens
@@ -66,18 +62,32 @@ void playFromList(
   } else if (audioOnly != null) {
     unawaited(handler.setAudioOnly(audioOnly));
   }
-  unawaited(
-    navigator.push(
-      MaterialPageRoute<void>(builder: (_) => const PlayerScreen()),
-    ),
-  );
+  unawaited(navigator.push(_buildPlayerRoute()));
 }
 
 void openPlayer(BuildContext context) {
-  unawaited(
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(builder: (_) => const PlayerScreen()),
-    ),
+  unawaited(Navigator.of(context).push(_buildPlayerRoute()));
+}
+
+PageRoute<void> _buildPlayerRoute() {
+  return PageRouteBuilder<void>(
+    transitionDuration: const Duration(milliseconds: 240),
+    reverseTransitionDuration: const Duration(milliseconds: 200),
+    pageBuilder: (context, animation, secondaryAnimation) => const PlayerScreen(),
+    transitionsBuilder: (context, animation, secondaryAnimation, child) {
+      final curved = CurvedAnimation(
+        parent: animation,
+        curve: Curves.easeOutCubic,
+        reverseCurve: Curves.easeInCubic,
+      );
+      return SlideTransition(
+        position: Tween<Offset>(
+          begin: const Offset(0, 1),
+          end: Offset.zero,
+        ).animate(curved),
+        child: child,
+      );
+    },
   );
 }
 

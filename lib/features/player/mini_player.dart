@@ -30,7 +30,7 @@ class MiniPlayer extends ConsumerWidget {
     final content = Column(
       mainAxisSize: MainAxisSize.min,
       children: [
-        const _MiniProgressBar(),
+        const RepaintBoundary(child: _MiniProgressBar()),
         InkWell(
           onTap: () => openPlayer(context),
           child: SizedBox(
@@ -49,6 +49,8 @@ class MiniPlayer extends ConsumerWidget {
                         CachedNetworkImage(
                           imageUrl: item.artUri.toString(),
                           fit: BoxFit.cover,
+                          memCacheWidth: 240,
+                          fadeInDuration: Duration.zero,
                           errorWidget: (context, url, error) => ColoredBox(
                             color: theme.colorScheme.surfaceContainerHighest,
                           ),
