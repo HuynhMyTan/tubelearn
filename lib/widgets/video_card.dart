@@ -126,6 +126,19 @@ class VideoCard extends StatelessWidget {
                     ],
                   ),
                 ),
+                if (onAddToQueue != null)
+                  IconButton(
+                    tooltip: 'Add to queue',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                    icon: Icon(
+                      Icons.add_to_queue_rounded,
+                      size: 19,
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                    onPressed: onAddToQueue,
+                  ),
                 if (hasMenu)
                   PopupMenuButton<_CardAction>(
                     padding: EdgeInsets.zero,

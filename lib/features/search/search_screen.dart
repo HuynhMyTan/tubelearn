@@ -220,12 +220,11 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
         return VideoCard(
           video: video,
           isLiked: likedIds.contains(video.id),
-          onTap: () => playFromList(context, ref, state.items, index),
-          onPlayAudio: () => playFromList(
+          onTap: () => playSingleVideo(context, ref, video, audioOnly: false),
+          onPlayAudio: () => playSingleVideo(
             context,
             ref,
-            state.items,
-            index,
+            video,
             audioOnly: true,
           ),
           onPlayNext: () => playNextVideo(context, ref, video),

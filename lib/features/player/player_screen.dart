@@ -19,6 +19,7 @@ import '../../player/tube_audio_handler.dart';
 import '../../widgets/hmt_logo.dart';
 import '../../widgets/save_to_playlist_sheet.dart';
 import '../../widgets/video_card.dart';
+import '../../widgets/video_tile.dart';
 import 'open_player.dart';
 
 /// Authentic YouTube Watch + YouTube Music player screen.
@@ -220,6 +221,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final repeatMode = ref.watch(repeatModeProvider).value ?? PlaybackRepeatMode.off;
     final speed = ref.watch(speedProvider).value ?? 1.0;
     final activePlaylist = ref.watch(activePlaylistProvider).value;
+    final hasUserQueue = ref.watch(hasUserQueueProvider).value ?? false;
     final sleepTimer = ref.watch(sleepTimerProvider).value ?? SleepTimerStatus.off;
     final inPip = ref.watch(inPipProvider).value ?? false;
     final likedList = ref.watch(likedVideosProvider);
@@ -365,16 +367,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 onCycleRepeat: handler.cyclePlaybackRepeatMode,
               ),
             ),
-            ..._buildQueueSlivers(
-              context: context,
-              theme: theme,
-              handler: handler,
-              queue: queue,
-              currentIndex: currentIndex,
-              repeatMode: repeatMode,
-              title: activePlaylist ?? 'Up next',
-              isPlaylistMode: activePlaylist != null,
-            ),
+            if (activePlaylist != null)
+              ..._buildQueueSlivers(
+                context: context,
+                theme: theme,
+                handler: handler,
+                queue: queue,
+                currentIndex: currentIndex,
+                repeatMode: repeatMode,
+                title: activePlaylist,
+                isPlaylistMode: true,
+              )
+            else ...[
+              if (hasUserQueue && queue.length > 1)
+                ..._buildQueueSlivers(
+                  context: context,
+                  theme: theme,
+                  handler: handler,
+                  queue: queue,
+                  currentIndex: currentIndex,
+                  repeatMode: repeatMode,
+                  title: 'Your queue',
+                  isPlaylistMode: false,
+                  onClearQueue: handler.clearUserQueue,
+                ),
+              ..._buildRelatedSlivers(
+                context: context,
+                theme: theme,
+                videoId: videoId,
+                detailsAsync: detailsAsync,
+                likedList: likedList,
+                audioMode: true,
+                hasUserQueue: hasUserQueue && queue.length > 1,
+              ),
+            ],
             const SliverToBoxAdapter(child: SizedBox(height: 28)),
           ],
         ),
@@ -571,8 +597,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     isPlaylistMode: true,
                   )
                 else ...[
-                  // Standalone Watch mode -> collapsible Queue pill + Related Videos (YouTube-style!)
-                  if (queue.length > 1)
+                  // Only show Queue when the user explicitly tapped "+ Queue" / "Play next"
+                  if (hasUserQueue && queue.length > 1)
                     SliverToBoxAdapter(
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
@@ -594,7 +620,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                                   const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
-                                      'Up next queue • ${(currentIndex ?? 0) + 1}/${queue.length}',
+                                      'Your queue • ${(currentIndex ?? 0) + 1}/${queue.length}',
                                       style: theme.textTheme.bodyMedium?.copyWith(
                                         fontWeight: FontWeight.w600,
                                       ),
@@ -612,7 +638,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                         ),
                       ),
                     ),
-                  if (_queueExpanded && queue.isNotEmpty)
+                  if (_queueExpanded && hasUserQueue && queue.length > 1)
                     ..._buildQueueSlivers(
                       context: context,
                       theme: theme,
@@ -620,14 +646,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                       queue: queue,
                       currentIndex: currentIndex,
                       repeatMode: repeatMode,
-                      title: 'Queue',
+                      title: 'Your queue',
                       isPlaylistMode: false,
+                      onClearQueue: () {
+                        handler.clearUserQueue();
+                        setState(() => _queueExpanded = false);
+                      },
                     ),
                   ..._buildRelatedSlivers(
                     context: context,
                     theme: theme,
+                    videoId: videoId,
                     detailsAsync: detailsAsync,
                     likedList: likedList,
+                    audioMode: false,
+                    hasUserQueue: hasUserQueue && queue.length > 1,
                   ),
                 ],
                 const SliverToBoxAdapter(child: SizedBox(height: 28)),
@@ -648,6 +681,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     required PlaybackRepeatMode repeatMode,
     required String title,
     required bool isPlaylistMode,
+    VoidCallback? onClearQueue,
   }) {
     if (queue.isEmpty) return const <Widget>[];
     final positionText =
@@ -708,6 +742,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 ),
                 onPressed: queue.length > 2 ? handler.shuffleUpcoming : null,
               ),
+              if (!isPlaylistMode && onClearQueue != null)
+                TextButton(
+                  style: TextButton.styleFrom(
+                    visualDensity: VisualDensity.compact,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                  ),
+                  onPressed: onClearQueue,
+                  child: const Text('Clear'),
+                ),
             ],
           ),
         ),
@@ -804,54 +847,160 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   List<Widget> _buildRelatedSlivers({
     required BuildContext context,
     required ThemeData theme,
+    required String? videoId,
     required AsyncValue<VideoDetails>? detailsAsync,
     required List<VideoItem> likedList,
+    required bool audioMode,
+    required bool hasUserQueue,
   }) {
     if (detailsAsync == null) return const <Widget>[];
     final likedIds = <String>{for (final v in likedList) v.id};
+
+    Widget header() => SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+            child: Row(
+              children: [
+                Text(
+                  'Recommended next',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    fontSize: 15,
+                  ),
+                ),
+                if (!hasUserQueue) ...[
+                  const SizedBox(width: 8),
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: theme.colorScheme.surfaceContainerHigh,
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Text(
+                      'Autoplay',
+                      style: theme.textTheme.labelSmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        );
+
     return detailsAsync.when(
-      loading: () => const <Widget>[
-        SliverToBoxAdapter(
+      loading: () => <Widget>[
+        header(),
+        const SliverToBoxAdapter(
           child: Padding(
             padding: EdgeInsets.all(24),
             child: Center(child: CircularProgressIndicator()),
           ),
         ),
       ],
-      error: (error, _) => const <Widget>[],
+      error: (error, _) => <Widget>[
+        header(),
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    'Could not load recommendations right now.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+                TextButton.icon(
+                  icon: const Icon(Icons.refresh_rounded, size: 18),
+                  label: const Text('Retry'),
+                  onPressed: videoId == null
+                      ? null
+                      : () => ref.invalidate(videoDetailsProvider(videoId)),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
       data: (details) {
-        if (details.related.isEmpty) return const <Widget>[];
-        return <Widget>[
-          SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
-              child: Text(
-                'Recommended next',
-                style: theme.textTheme.titleSmall?.copyWith(
-                  fontWeight: FontWeight.w700,
-                  fontSize: 15,
+        if (details.related.isEmpty) {
+          return <Widget>[
+            header(),
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'No recommendations loaded yet.',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      icon: const Icon(Icons.refresh_rounded, size: 18),
+                      label: const Text('Reload'),
+                      onPressed: videoId == null
+                          ? null
+                          : () => ref.invalidate(videoDetailsProvider(videoId)),
+                    ),
+                  ],
                 ),
               ),
             ),
-          ),
+          ];
+        }
+        return <Widget>[
+          header(),
           SliverList.builder(
             itemCount: details.related.length,
             itemBuilder: (context, index) {
               final video = details.related[index];
+              if (audioMode) {
+                return VideoTile(
+                  video: video,
+                  compact: true,
+                  isLiked: likedIds.contains(video.id),
+                  onTap: () => unawaited(
+                    ref.read(audioHandlerProvider).playSingle(
+                          video,
+                          audioOnly: true,
+                        ),
+                  ),
+                  onPlayAudio: () => unawaited(
+                    ref.read(audioHandlerProvider).playSingle(
+                          video,
+                          audioOnly: true,
+                        ),
+                  ),
+                  onPlayNext: () => playNextVideo(context, ref, video),
+                  onAddToQueue: () => enqueueVideo(context, ref, video),
+                  onSaveToPlaylist: () =>
+                      showSaveToPlaylistSheet(context, ref, video),
+                  onDownload: () => showDownloadSheet(context, ref, video),
+                  onToggleLike: () =>
+                      unawaited(toggleLikeVideo(context, ref, video)),
+                );
+              }
               return VideoCard(
                 video: video,
                 isLiked: likedIds.contains(video.id),
                 onTap: () => unawaited(
-                  ref.read(audioHandlerProvider).playVideos(
-                        details.related,
-                        index,
+                  ref.read(audioHandlerProvider).playSingle(
+                        video,
                         audioOnly: false,
                       ),
                 ),
                 onPlayAudio: () => unawaited(
-                  ref.read(audioHandlerProvider).playVideos(
-                        details.related,
-                        index,
+                  ref.read(audioHandlerProvider).playSingle(
+                        video,
                         audioOnly: true,
                       ),
                 ),

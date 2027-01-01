@@ -151,11 +151,12 @@ void main() {
   });
 
   group('Discovery & deduplication', () {
-    VideoItem v(String id, String title, String channel) => VideoItem(
+    VideoItem v(String id, String title, String channel, {Duration? duration}) => VideoItem(
           id: id,
           title: title,
           channel: channel,
           thumbnailUrl: 'https://i.ytimg.com/vi/$id/mqdefault.jpg',
+          duration: duration,
         );
 
     test('normalizeSongTitle strips MV/Lyrics/Remix noise', () {
@@ -163,6 +164,48 @@ void main() {
         YoutubeService.normalizeSongTitle('Chúng Ta Của Hiện Tại (Official MV) [4K]'),
         YoutubeService.normalizeSongTitle('Chúng Ta Của Hiện Tại - Lyrics Audio'),
       );
+    });
+
+    test('extractArtistsFromTitle extracts featured and lead artists', () {
+      final artists = YoutubeService.extractArtistsFromTitle(
+        'Hngle - Tìm em ft. Bảo Anh | Official Music Video',
+      );
+      expect(artists, contains('Bảo Anh'));
+      expect(artists, contains('Hngle'));
+    });
+
+    test('buildDiscoveryQueries targets Official MVs and avoids ballad mixes', () {
+      final queries = YoutubeService.buildDiscoveryQueries(
+        title: 'Hngle - Tìm em ft. Bảo Anh | Official Music Video',
+        channel: 'HNGLE / hưng lê',
+        isMusic: true,
+        userTaste: const <String>[],
+      );
+      expect(queries, contains('HNGLE official music video'));
+      expect(queries, contains('Bảo Anh official music video'));
+      expect(
+        queries.any((q) => q.toLowerCase().contains('tuyển chọn')),
+        isFalse,
+      );
+    });
+
+    test('interleaveDiverse filters remixes & long mixes and prioritizes Official MVs', () {
+      final bucket = <VideoItem>[
+        v('1', 'Tìm em (Remix Nonstop)', 'DJ Channel', duration: const Duration(minutes: 4)),
+        v('2', 'Tuyển Chọn Nhạc Ballad Buồn Hay Nhất', 'Music Mix', duration: const Duration(minutes: 45)),
+        v('3', 'Bài Hát Bình Thường', 'Artist X', duration: const Duration(minutes: 3)),
+        v('4', 'Lệ Lưu Ly - Official Music Video', 'Artist Y', duration: const Duration(minutes: 4)),
+      ];
+      final result = YoutubeService.interleaveDiverse(
+        <List<VideoItem>>[bucket],
+        filterOutRemixesAndMixes: true,
+        preferOfficialMvs: true,
+      );
+      final ids = <String>[for (final item in result) item.id];
+      expect(ids, isNot(contains('1')));
+      expect(ids, isNot(contains('2')));
+      expect(ids.first, '4');
+      expect(ids, contains('3'));
     });
 
     test('interleaveDiverse filters duplicate song uploads and caps channel spam', () {

@@ -7,6 +7,32 @@ import '../../core/providers.dart';
 import '../../data/models/video_item.dart';
 import '../player/player_screen.dart';
 
+/// Plays a single standalone video/song with NO auto-populated queue, so
+/// playback continues naturally via YouTube-style Autoplay from Recommended
+/// videos/songs unless the user explicitly taps `+ Queue`.
+void playSingleVideo(
+  BuildContext context,
+  WidgetRef ref,
+  VideoItem video, {
+  bool? audioOnly,
+}) {
+  final handler = ref.read(audioHandlerProvider);
+  final navigator = Navigator.of(context);
+  final sameVideo =
+      handler.activePlaylistName == null && handler.mediaItem.value?.id == video.id;
+
+  if (!sameVideo) {
+    unawaited(handler.playSingle(video, audioOnly: audioOnly));
+  } else if (audioOnly != null) {
+    unawaited(handler.setAudioOnly(audioOnly));
+  }
+  unawaited(
+    navigator.push(
+      MaterialPageRoute<void>(builder: (_) => const PlayerScreen()),
+    ),
+  );
+}
+
 /// Starts playing `items[index]` (with the whole list as the queue) and opens
 /// the player. When [playlistName] is provided, the player locks strictly to
 /// that playlist's items.

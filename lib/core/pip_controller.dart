@@ -17,10 +17,12 @@ class PipController {
 
   final StreamController<bool> _inPipController = StreamController<bool>.broadcast();
   bool _inPip = false;
+  String? _lastError;
   IosPipClosedCallback? onIosPipClosed;
 
   bool get inPip => _inPip;
   Stream<bool> get inPipStream => _inPipController.stream;
+  String? get lastError => _lastError;
 
   bool get isSupported => Platform.isAndroid || Platform.isIOS;
 
@@ -44,6 +46,7 @@ class PipController {
     bool isLocalFile = false,
   }) async {
     if (!isSupported) return false;
+    _lastError = null;
     try {
       final ok = await _channel.invokeMethod<bool>('enterPip', <String, Object?>{
         'url': url,
@@ -52,7 +55,8 @@ class PipController {
         'isLocalFile': isLocalFile,
       });
       return ok == true;
-    } catch (_) {
+    } catch (e) {
+      _lastError = e.toString();
       return false;
     }
   }
@@ -72,6 +76,10 @@ class PipController {
         final active = call.arguments == true;
         _inPip = active;
         if (!_inPipController.isClosed) _inPipController.add(active);
+      case 'onPipError':
+        if (call.arguments is String && (call.arguments as String).isNotEmpty) {
+          _lastError = call.arguments as String;
+        }
       case 'onIosPipClosed':
         _inPip = false;
         if (!_inPipController.isClosed) _inPipController.add(false);

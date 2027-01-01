@@ -38,10 +38,12 @@ class SleepTimerStatus {
 /// Single owner of the media_kit [Player].
 ///
 /// Optimized for minimal startup & track-switch latency:
-/// * Fast-start libmpv buffering properties configured once on boot
-/// * Prefetches the next 2 tracks in the queue in the background
-/// * Opens only the lightweight audio stream in Audio (Music) mode
-/// * Coordinates native Picture-in-Picture handoff on iOS & Android
+/// * Fast-start libmpv probing & buffering configured once on boot
+/// * Auto-retries once with fresh stream URLs if a track fails to load/play
+/// * Pure YouTube Autoplay from Official-MV related candidates when the user
+///   has no manual queue or active Playlist
+/// * Explicit-only Queue created when the user taps `+ Queue` / `Play next`
+/// * Native iOS HLS/MP4 Picture-in-Picture handoff via AVPictureInPictureController
 class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   TubeAudioHandler({
     required this.youtube,
@@ -76,6 +78,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       StreamController<List<VideoItem>>.broadcast();
   final StreamController<String?> _playlistNameController =
       StreamController<String?>.broadcast();
+  final StreamController<bool> _hasUserQueueController =
+      StreamController<bool>.broadcast();
   final StreamController<SleepTimerStatus> _sleepTimerController =
       StreamController<SleepTimerStatus>.broadcast();
   final StreamController<String> _noticeController =
@@ -93,13 +97,19 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   List<SponsorSegment> _segments = const <SponsorSegment>[];
   final Set<int> _skippedSegmentIndexes = <int>{};
 
+  // Autoplay discovery pool (used when no manual queue & no strict playlist)
+  List<VideoItem> _autoplayCandidates = const <VideoItem>[];
+  final Set<String> _sessionPlayedIds = <String>{};
+
   String? _activePlaylistName;
+  bool _hasUserQueue = false;
   int _index = -1;
   int _loadToken = 0;
   bool _loading = false;
   bool _wantPlay = false;
   bool _ended = false;
   bool _stopped = true;
+  bool _retriedCurrentTrack = false;
   String? _error;
   bool _inBackground = false;
   bool _audioOnly = false;
@@ -122,6 +132,9 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   String? get activePlaylistName => _activePlaylistName;
   Stream<String?> get activePlaylistStream => _playlistNameController.stream;
 
+  bool get hasUserQueue => _hasUserQueue;
+  Stream<bool> get hasUserQueueStream => _hasUserQueueController.stream;
+
   SleepTimerStatus get sleepTimer => _sleepTimerStatus;
   Stream<SleepTimerStatus> get sleepTimerStream => _sleepTimerController.stream;
 
@@ -131,6 +144,36 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   double get volume => player.state.volume;
 
   Future<void> setVolume(double volume) => player.setVolume(volume.clamp(0.0, 100.0));
+
+  /// Registers recommended/related candidates for YouTube-style Autoplay when
+  /// the user has no explicit queue and is not inside a strict Playlist.
+  void setAutoplayCandidates(String forVideoId, List<VideoItem> related) {
+    if (mediaItem.value?.id != forVideoId) return;
+    _autoplayCandidates = related;
+    if (_activePlaylistName == null &&
+        _index >= 0 &&
+        _index + 1 >= queue.value.length &&
+        related.isNotEmpty) {
+      final nextAuto = _pickNextAutoplay();
+      if (nextAuto != null) {
+        youtube.prefetchStreams(<String>[nextAuto.id]);
+      }
+    }
+  }
+
+  /// Plays a single standalone video/song with NO auto-populated queue.
+  /// When it finishes (or Next is tapped), playback seamlessly continues via
+  /// YouTube-style Autoplay from Recommended videos/songs.
+  Future<void> playSingle(VideoItem video, {bool? audioOnly}) async {
+    if (audioOnly != null && _audioOnly != audioOnly) {
+      _audioOnly = audioOnly;
+      if (!_audioOnlyController.isClosed) _audioOnlyController.add(audioOnly);
+    }
+    _setActivePlaylistName(null);
+    _setHasUserQueue(false);
+    queue.add(<MediaItem>[_toMediaItem(video)]);
+    await _playIndex(0);
+  }
 
   /// Replaces the queue with [videos] and starts playing [index].
   /// When [playlistName] is set, the player enters strict playlist mode and
@@ -148,6 +191,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       if (!_audioOnlyController.isClosed) _audioOnlyController.add(audioOnly);
     }
     _setActivePlaylistName(playlistName);
+    _setHasUserQueue(playlistName == null && videos.length > 1);
     final ordered = List<VideoItem>.of(videos);
     var startIndex = index;
     if (shuffle && ordered.length > 1) {
@@ -158,10 +202,18 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     await _playIndex(startIndex);
   }
 
+  /// Clears any manual upcoming queue items while keeping the active track playing.
+  void clearUserQueue() {
+    final current = queue.value;
+    if (current.isEmpty || _index < 0 || _index >= current.length) return;
+    final active = current[_index];
+    _index = 0;
+    queue.add(<MediaItem>[active]);
+    _setHasUserQueue(false);
+    _broadcast();
+  }
+
   /// Toggles between Video (Watch) mode and Audio (Music) mode.
-  /// If the current track was opened with the lightweight audio-only fast path,
-  /// switching back to Video mode seamlessly reopens the video+audio stream at
-  /// the exact current position.
   Future<void> setAudioOnly(bool value) async {
     if (_audioOnly == value) return;
     _audioOnly = value;
@@ -205,8 +257,9 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       return pip.enterPip();
     }
 
-    // iOS: hand off a single-URL video+audio stream (local file, HLS, or muxed MP4)
-    // to native AVPlayer + AVPictureInPictureController, pausing media_kit cleanly.
+    final currentItem = mediaItem.value;
+    if (currentItem == null) return false;
+
     String? url;
     String? userAgent;
     var isLocal = false;
@@ -214,14 +267,18 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (local != null && File(local).existsSync()) {
       url = local;
       isLocal = true;
-    } else if (_resolved != null) {
-      final r = _resolved!;
-      url = (r.pipUrl ?? r.options.where((o) => o.muxed).firstOrNull?.videoUrl)?.toString();
-      userAgent = r.userAgent;
+    } else {
+      // Fetch Apple-native HLS (.m3u8) or iOS muxed MP4 specifically for AVPlayer PiP
+      final iosStream = await youtube.resolveIosPipStream(
+        currentItem.id,
+        existing: _resolved,
+      );
+      url = iosStream?.url.toString();
+      userAgent = iosStream?.userAgent;
     }
 
     if (url == null || url.isEmpty) {
-      _emitNotice('PiP unavailable for this stream');
+      _emitNotice('PiP unavailable for this video');
       return false;
     }
 
@@ -236,8 +293,12 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     );
     if (!ok) {
       _iosPipActive = false;
-      if (_wantPlay) await player.play();
-      _emitNotice('Could not start Picture-in-Picture');
+      await _syncVideoTrack();
+      if (_wantPlay) {
+        await _activateSession();
+        await player.play();
+      }
+      _emitNotice(pip.lastError ?? 'Could not start Picture-in-Picture');
     }
     return ok;
   }
@@ -319,42 +380,42 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   void cancelSleepTimer() => setSleepTimer(null);
 
-  /// Inserts [video] right after the currently playing item, or plays it
-  /// immediately if nothing is active.
+  /// Inserts [video] right after the currently playing item, creating an explicit
+  /// user queue (or plays it immediately if nothing is active).
   Future<void> playNext(VideoItem video) async {
     final item = _toMediaItem(video);
     final current = List<MediaItem>.of(queue.value);
     if (_stopped || current.isEmpty || _index < 0) {
-      _setActivePlaylistName(null);
-      queue.add(<MediaItem>[item]);
-      await _playIndex(0);
+      await playSingle(video);
       return;
     }
     final insertAt = (_index + 1).clamp(0, current.length);
     current.insert(insertAt, item);
     queue.add(current);
+    if (_activePlaylistName == null) _setHasUserQueue(true);
     _broadcast();
     youtube.prefetchStreams(<String>[video.id]);
   }
 
-  /// Appends [video] to the end of the queue, or plays it immediately if
-  /// nothing is active.
+  /// Appends [video] to the end of the explicit user queue (or plays it
+  /// immediately if nothing is active).
   Future<void> enqueue(VideoItem video) async {
     final item = _toMediaItem(video);
     final current = List<MediaItem>.of(queue.value);
     if (_stopped || current.isEmpty || _index < 0) {
-      _setActivePlaylistName(null);
-      queue.add(<MediaItem>[item]);
-      await _playIndex(0);
+      await playSingle(video);
       return;
     }
     current.add(item);
     queue.add(current);
+    if (_activePlaylistName == null) _setHasUserQueue(true);
     _broadcast();
+    if (_index + 1 == current.length - 1) {
+      youtube.prefetchStreams(<String>[video.id]);
+    }
   }
 
-  /// Moves a queue item from [oldIndex] to [newIndex] (standard list index,
-  /// already adjusted for removal) while keeping the current track active.
+  /// Moves a queue item from [oldIndex] to [newIndex] while keeping the current track active.
   void moveQueueItem(int oldIndex, int newIndex) {
     final current = List<MediaItem>.of(queue.value);
     if (oldIndex < 0 ||
@@ -428,7 +489,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   Future<void> play() async {
     if (queue.value.isEmpty) return;
     if (_error != null) {
-      await _playIndex(_index < 0 ? 0 : _index);
+      await _playIndex(_index < 0 ? 0 : _index, forceRefresh: true);
       return;
     }
     _wantPlay = true;
@@ -467,8 +528,17 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (len == 0) return;
     if (_index + 1 < len) {
       await _playIndex(_index + 1);
-    } else if (_repeatMode == PlaybackRepeatMode.all) {
+      return;
+    }
+    if (_repeatMode == PlaybackRepeatMode.all) {
       await _playIndex(0);
+      return;
+    }
+    if (_activePlaylistName == null) {
+      final nextAuto = _pickNextAutoplay();
+      if (nextAuto != null) {
+        await playSingle(nextAuto);
+      }
     }
   }
 
@@ -491,6 +561,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (_stopped || _index < 0) {
       await _playIndex(current.length - 1);
     } else {
+      if (_activePlaylistName == null) _setHasUserQueue(true);
       _broadcast();
     }
   }
@@ -505,6 +576,9 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (current.isEmpty) {
       await stop();
       return;
+    }
+    if (current.length <= 1 && _activePlaylistName == null) {
+      _setHasUserQueue(false);
     }
     if (index < _index) {
       _index--;
@@ -539,14 +613,17 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _ended = false;
     _error = null;
     _stopped = true;
+    _retriedCurrentTrack = false;
     _resolved = null;
     _currentLocalFilePath = null;
     _openedAudioOnly = false;
     _iosPipActive = false;
     _segments = const <SponsorSegment>[];
     _skippedSegmentIndexes.clear();
+    _autoplayCandidates = const <VideoItem>[];
     cancelSleepTimer();
     _setActivePlaylistName(null);
+    _setHasUserQueue(false);
     _publishQuality(QualityInfo.empty);
     _updateAutoPip();
     unawaited(pip.stopPip());
@@ -570,9 +647,11 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     try {
       await platform.setProperty('cache', 'yes');
       await platform.setProperty('cache-pause-initial', 'no');
+      await platform.setProperty('demuxer-lavf-probesize', '262144');
+      await platform.setProperty('demuxer-lavf-analyzeduration', '0.5');
       await platform.setProperty('demuxer-max-bytes', '33554432');
       await platform.setProperty('demuxer-readahead-secs', '12');
-      await platform.setProperty('network-timeout', '15');
+      await platform.setProperty('network-timeout', '12');
       await platform.setProperty('audio-display', 'no');
       await platform.setProperty('hwdec', 'auto-safe');
     } catch (_) {
@@ -580,7 +659,25 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _playIndex(int index) async {
+  VideoItem? _pickNextAutoplay() {
+    if (_activePlaylistName != null || _autoplayCandidates.isEmpty) return null;
+    final currentId = mediaItem.value?.id;
+    for (final candidate in _autoplayCandidates) {
+      if (candidate.id != currentId && !_sessionPlayedIds.contains(candidate.id)) {
+        return candidate;
+      }
+    }
+    for (final candidate in _autoplayCandidates) {
+      if (candidate.id != currentId) return candidate;
+    }
+    return null;
+  }
+
+  Future<void> _playIndex(
+    int index, {
+    bool forceRefresh = false,
+    bool isRetry = false,
+  }) async {
     final items = queue.value;
     if (index < 0 || index >= items.length) return;
 
@@ -600,13 +697,22 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _resolved = null;
     _currentLocalFilePath = null;
     _openedAudioOnly = false;
+    if (!isRetry) {
+      _retriedCurrentTrack = false;
+    }
     _segments = const <SponsorSegment>[];
     _skippedSegmentIndexes.clear();
+    _sessionPlayedIds.add(currentItem.id);
+    if (_sessionPlayedIds.length > 60) {
+      _sessionPlayedIds.remove(_sessionPlayedIds.first);
+    }
     _publishQuality(QualityInfo.empty);
     mediaItem.add(currentItem);
     _broadcast();
-    unawaited(_recordHistory(currentItem));
-    unawaited(_loadSponsorSegments(currentItem.id, token));
+    if (!isRetry) {
+      unawaited(_recordHistory(currentItem));
+      unawaited(_loadSponsorSegments(currentItem.id, token));
+    }
 
     // Activate AudioSession in parallel with stream resolution!
     final sessionFuture = _activateSession();
@@ -629,7 +735,10 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
         return;
       }
 
-      final resolved = await youtube.resolveStreams(currentItem.id);
+      final resolved = await youtube.resolveStreams(
+        currentItem.id,
+        forceRefresh: forceRefresh,
+      );
       if (token != _loadToken) return;
       _resolved = resolved;
 
@@ -682,6 +791,13 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       _prefetchUpcoming();
     } catch (e) {
       if (token != _loadToken) return;
+      // Auto-retry once with a fresh stream manifest before showing an error!
+      if (!isRetry) {
+        _retriedCurrentTrack = true;
+        youtube.invalidateStreamCache(currentItem.id);
+        await _playIndex(index, forceRefresh: true, isRetry: true);
+        return;
+      }
       _error = _describe(e);
       _wantPlay = false;
     }
@@ -764,15 +880,17 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     }
   }
 
-  /// Waits briefly until mpv finishes loading the container header (duration or
-  /// video track list appears) so `audio-add` / `seek` succeed reliably.
+  /// Waits briefly until mpv finishes loading the container header (duration,
+  /// width, or video track list appears) so `audio-add` / `seek` succeed reliably.
   Future<void> _waitForMediaReady() async {
     if (player.state.duration > Duration.zero ||
+        (player.state.width ?? 0) > 0 ||
         player.state.tracks.video.length > 2) {
       return;
     }
     final completer = Completer<void>();
     late final StreamSubscription<Duration> durSub;
+    late final StreamSubscription<int?> widthSub;
     late final StreamSubscription<Tracks> trackSub;
     void finish() {
       if (!completer.isCompleted) completer.complete();
@@ -781,16 +899,20 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     durSub = player.stream.duration.listen((d) {
       if (d > Duration.zero) finish();
     });
+    widthSub = player.stream.width.listen((w) {
+      if (w != null && w > 0) finish();
+    });
     trackSub = player.stream.tracks.listen((t) {
       if (t.video.length > 2) finish();
     });
 
     try {
-      await completer.future.timeout(const Duration(seconds: 8));
+      await completer.future.timeout(const Duration(seconds: 4));
     } on TimeoutException {
       // Continue anyway.
     } finally {
       await durSub.cancel();
+      await widthSub.cancel();
       await trackSub.cancel();
     }
   }
@@ -840,6 +962,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       unawaited(skipToNext());
     } else if (_repeatMode == PlaybackRepeatMode.all && queue.value.isNotEmpty) {
       unawaited(_playIndex(0));
+    } else if (_activePlaylistName == null && _pickNextAutoplay() != null) {
+      unawaited(skipToNext());
     } else {
       _ended = true;
       _wantPlay = false;
@@ -884,6 +1008,17 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   void _onPlayerError(String message) {
     if (_stopped || message.isEmpty) return;
+    // Automatically recover once from transient 403 / expired URL errors
+    if (!_retriedCurrentTrack &&
+        _currentLocalFilePath == null &&
+        _index >= 0 &&
+        _index < queue.value.length) {
+      _retriedCurrentTrack = true;
+      final currentId = queue.value[_index].id;
+      youtube.invalidateStreamCache(currentId);
+      unawaited(_playIndex(_index, forceRefresh: true, isRetry: true));
+      return;
+    }
     _error = message;
     _wantPlay = false;
     _updateAutoPip();
@@ -941,6 +1076,12 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   void _setActivePlaylistName(String? name) {
     _activePlaylistName = name;
     if (!_playlistNameController.isClosed) _playlistNameController.add(name);
+  }
+
+  void _setHasUserQueue(bool value) {
+    if (_hasUserQueue == value) return;
+    _hasUserQueue = value;
+    if (!_hasUserQueueController.isClosed) _hasUserQueueController.add(value);
   }
 
   void _publishSleepTimer(SleepTimerStatus status) {

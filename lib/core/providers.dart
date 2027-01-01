@@ -212,6 +212,12 @@ final activePlaylistProvider = StreamProvider<String?>((ref) async* {
   yield* handler.activePlaylistStream;
 });
 
+final hasUserQueueProvider = StreamProvider<bool>((ref) async* {
+  final handler = ref.watch(audioHandlerProvider);
+  yield handler.hasUserQueue;
+  yield* handler.hasUserQueueStream;
+});
+
 final sleepTimerProvider = StreamProvider<SleepTimerStatus>((ref) async* {
   final handler = ref.watch(audioHandlerProvider);
   yield handler.sleepTimer;
@@ -235,11 +241,23 @@ final inPipProvider = StreamProvider<bool>((ref) async* {
 final videoDetailsProvider =
     FutureProvider.autoDispose.family<VideoDetails, String>((ref, videoId) async {
   final youtube = ref.watch(youtubeServiceProvider);
+  final handler = ref.read(audioHandlerProvider);
+  final active = handler.mediaItem.value;
+  final fallbackTitle = active?.id == videoId ? active!.title : '';
+  final fallbackChannel = active?.id == videoId ? (active!.artist ?? '') : '';
+  final fallbackDuration = active?.id == videoId ? active!.duration : null;
   final taste = ref.read(prefsProvider).buildPersonalizedQueries(maxQueries: 3);
-  final details = await youtube.loadVideoDetails(videoId, userTaste: taste);
-  // Warm up stream URLs for top 2 related videos so tapping them starts fast!
+  final details = await youtube.loadVideoDetails(
+    videoId,
+    fallbackTitle: fallbackTitle,
+    fallbackChannel: fallbackChannel,
+    fallbackDuration: fallbackDuration,
+    userTaste: taste,
+  );
+  handler.setAutoplayCandidates(videoId, details.related);
+  // Warm up stream URLs for top 3 related videos so tapping or autoplaying them is fast!
   youtube.prefetchStreams(<String>[
-    for (final v in details.related.take(2)) v.id,
+    for (final v in details.related.take(3)) v.id,
   ]);
   return details;
 });

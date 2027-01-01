@@ -105,7 +105,7 @@ class LibraryScreen extends ConsumerWidget {
                       width: 156,
                       child: InkWell(
                         borderRadius: BorderRadius.circular(8),
-                        onTap: () => playFromList(context, ref, history, index),
+                        onTap: () => playSingleVideo(context, ref, video),
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [

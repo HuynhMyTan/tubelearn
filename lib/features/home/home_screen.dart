@@ -100,18 +100,16 @@ class HomeScreen extends ConsumerWidget {
                     return VideoCard(
                       video: video,
                       isLiked: likedIds.contains(video.id),
-                      onTap: () => playFromList(
+                      onTap: () => playSingleVideo(
                         context,
                         ref,
-                        items,
-                        index,
+                        video,
                         audioOnly: false,
                       ),
-                      onPlayAudio: () => playFromList(
+                      onPlayAudio: () => playSingleVideo(
                         context,
                         ref,
-                        items,
-                        index,
+                        video,
                         audioOnly: true,
                       ),
                       onPlayNext: () => playNextVideo(context, ref, video),

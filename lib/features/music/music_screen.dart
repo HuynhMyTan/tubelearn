@@ -153,18 +153,16 @@ class MusicScreen extends ConsumerWidget {
                       compact: true,
                       selected: video.id == currentId,
                       isLiked: likedIds.contains(video.id),
-                      onTap: () => playFromList(
+                      onTap: () => playSingleVideo(
                         context,
                         ref,
-                        items,
-                        index,
+                        video,
                         audioOnly: true,
                       ),
-                      onPlayAudio: () => playFromList(
+                      onPlayAudio: () => playSingleVideo(
                         context,
                         ref,
-                        items,
-                        index,
+                        video,
                         audioOnly: true,
                       ),
                       onPlayNext: () => playNextVideo(context, ref, video),

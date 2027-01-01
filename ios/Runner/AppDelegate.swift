@@ -69,9 +69,13 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
   private var pipController: AVPictureInPictureController?
   private var possibleObservation: NSKeyValueObservation?
   private var statusObservation: NSKeyValueObservation?
+  private var readyForDisplayObservation: NSKeyValueObservation?
   private var pendingCompletion: FlutterResult?
   private var timeoutWork: DispatchWorkItem?
   private var didStartPip = false
+  private var startRequested = false
+  private var didSeek = false
+  private var initialPositionMs: Int64 = 0
 
   init(channel: FlutterMethodChannel) {
     self.channel = channel
@@ -91,6 +95,7 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
         return
       }
       guard AVPictureInPictureController.isPictureInPictureSupported() else {
+        self.reportError("PiP is not supported on this device")
         completion(false)
         return
       }
@@ -104,6 +109,7 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
         mediaUrl = URL(string: urlString)
       }
       guard let url = mediaUrl else {
+        self.reportError("Invalid PiP stream URL")
         completion(false)
         return
       }
@@ -127,27 +133,37 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
 
       let asset = AVURLAsset(url: url, options: options)
       let item = AVPlayerItem(asset: asset)
+      item.preferredForwardBufferDuration = 5.0
       let avPlayer = AVPlayer(playerItem: item)
       avPlayer.allowsExternalPlayback = true
+      avPlayer.automaticallyWaitsToMinimizeStalling = false
 
       let layer = AVPlayerLayer(player: avPlayer)
       layer.videoGravity = .resizeAspect
 
-      // Attach a tiny 1x1 invisible host view to the active window so UIKit allows PiP.
       guard let keyWindow = self.activeKeyWindow() else {
+        self.reportError("Could not find active window for PiP")
         completion(false)
         return
       }
-      let container = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-      container.backgroundColor = .clear
+
+      // Attach a genuinely visible, full-alpha 16:9 host view while buffering
+      // so iOS allows AVPictureInPictureController to render and launch cleanly.
+      // Once PiP starts, we fade hostView.alpha to 0.0.
+      let topInset = keyWindow.safeAreaInsets.top
+      let width = keyWindow.bounds.width
+      let height = max(90.0, width * 9.0 / 16.0)
+      let container = UIView(frame: CGRect(x: 0, y: topInset, width: width, height: height))
+      container.backgroundColor = .black
       container.isUserInteractionEnabled = false
-      container.alpha = 0.01
+      container.alpha = 1.0
       layer.frame = container.bounds
       container.layer.addSublayer(layer)
       keyWindow.addSubview(container)
 
       guard let pip = AVPictureInPictureController(playerLayer: layer) else {
         container.removeFromSuperview()
+        self.reportError("Failed to create AVPictureInPictureController")
         completion(false)
         return
       }
@@ -162,39 +178,91 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
       self.pipController = pip
       self.pendingCompletion = completion
       self.didStartPip = false
+      self.startRequested = false
+      self.didSeek = false
+      self.initialPositionMs = positionMs
 
-      if positionMs > 0 {
-        let target = CMTime(value: positionMs, timescale: 1000)
-        avPlayer.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
-      }
       avPlayer.play()
 
-      self.possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] controller, _ in
+      self.statusObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] observedItem, _ in
         DispatchQueue.main.async {
-          guard let self = self, !self.didStartPip else { return }
-          if controller.isPictureInPicturePossible {
-            controller.startPictureInPicture()
+          guard let self = self else { return }
+          switch observedItem.status {
+          case .readyToPlay:
+            if !self.didSeek && self.initialPositionMs > 0 {
+              self.didSeek = true
+              let target = CMTime(value: self.initialPositionMs, timescale: 1000)
+              self.player?.seek(
+                to: target,
+                toleranceBefore: CMTime(seconds: 1.0, preferredTimescale: 1000),
+                toleranceAfter: CMTime(seconds: 1.0, preferredTimescale: 1000)
+              ) { [weak self] _ in
+                DispatchQueue.main.async {
+                  self?.player?.play()
+                  self?.tryStartPipIfReady()
+                }
+              }
+            } else {
+              self.tryStartPipIfReady()
+            }
+          case .failed:
+            let errText = observedItem.error?.localizedDescription ?? "Stream failed to load for PiP"
+            self.reportError(errText)
+            let wasPending = self.pendingCompletion != nil
+            self.finishPending(success: false)
+            self.cleanup(notifyFlutter: !wasPending)
+          case .unknown:
+            break
+          @unknown default:
+            break
           }
         }
       }
 
-      self.statusObservation = item.observe(\.status, options: [.new]) { [weak self] observedItem, _ in
+      self.readyForDisplayObservation = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
         DispatchQueue.main.async {
-          guard let self = self else { return }
-          if observedItem.status == .failed {
-            self.finishPending(success: false)
-            self.cleanup(notifyFlutter: true)
-          }
+          self?.tryStartPipIfReady()
+        }
+      }
+
+      self.possibleObservation = pip.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] _, _ in
+        DispatchQueue.main.async {
+          self?.tryStartPipIfReady()
         }
       }
 
       let timeout = DispatchWorkItem { [weak self] in
         guard let self = self, !self.didStartPip else { return }
+        self.reportError("PiP timed out while preparing video")
         self.finishPending(success: false)
         self.cleanup(notifyFlutter: false)
       }
       self.timeoutWork = timeout
-      DispatchQueue.main.asyncAfter(deadline: .now() + 8.0, execute: timeout)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 10.0, execute: timeout)
+    }
+  }
+
+  private func tryStartPipIfReady() {
+    guard
+      !didStartPip,
+      !startRequested,
+      let item = player?.currentItem,
+      let layer = playerLayer,
+      let pip = pipController
+    else {
+      return
+    }
+    guard item.status == .readyToPlay, layer.isReadyForDisplay, pip.isPictureInPicturePossible else {
+      return
+    }
+    startRequested = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+      guard let self = self, !self.didStartPip, let activePip = self.pipController else { return }
+      if activePip.isPictureInPicturePossible {
+        activePip.startPictureInPicture()
+      } else {
+        self.startRequested = false
+      }
     }
   }
 
@@ -207,6 +275,10 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
         self.cleanup(notifyFlutter: false)
       }
     }
+  }
+
+  private func reportError(_ message: String) {
+    channel?.invokeMethod("onPipError", arguments: message)
   }
 
   private func activeKeyWindow() -> UIWindow? {
@@ -250,6 +322,8 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
     possibleObservation = nil
     statusObservation?.invalidate()
     statusObservation = nil
+    readyForDisplayObservation?.invalidate()
+    readyForDisplayObservation = nil
     timeoutWork?.cancel()
     timeoutWork = nil
 
@@ -261,6 +335,8 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
     hostView = nil
     player = nil
     didStartPip = false
+    startRequested = false
+    didSeek = false
 
     if notifyFlutter {
       channel?.invokeMethod("onIosPipClosed", arguments: [
@@ -276,6 +352,7 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
     _ pictureInPictureController: AVPictureInPictureController
   ) {
     didStartPip = true
+    hostView?.alpha = 0.0
     finishPending(success: true)
     channel?.invokeMethod("onPipModeChanged", arguments: true)
   }
@@ -284,8 +361,10 @@ private final class NativeIosPipManager: NSObject, AVPictureInPictureControllerD
     _ pictureInPictureController: AVPictureInPictureController,
     failedToStartPictureInPictureWithError error: Error
   ) {
+    reportError(error.localizedDescription)
+    let wasPending = pendingCompletion != nil
     finishPending(success: false)
-    cleanup(notifyFlutter: true)
+    cleanup(notifyFlutter: !wasPending)
   }
 
   func pictureInPictureController(
