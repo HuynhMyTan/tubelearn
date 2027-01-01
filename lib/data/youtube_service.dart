@@ -130,6 +130,7 @@ class YoutubeService {
     final comments = <VideoComment>[];
     var totalComments = 0;
     try {
+      // ignore: deprecated_member_use
       final list = await _yt.videos.comments.getComments(video);
       if (list != null) {
         totalComments = list.totalLength;
