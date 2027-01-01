@@ -1,9 +1,11 @@
 import 'package:hive_ce_flutter/hive_ce_flutter.dart';
 
 import '../core/constants.dart';
+import 'models/download_item.dart';
+import 'models/playlist_model.dart';
 import 'models/video_item.dart';
 
-/// Small key/value store for user preferences, favorites & history (Hive CE).
+/// Key/value store for user preferences, playlists, downloads, favorites & history (Hive CE).
 class PrefsRepository {
   PrefsRepository._(this._box);
 
@@ -11,8 +13,11 @@ class PrefsRepository {
   static const String _qualityKey = 'preferred_quality';
   static const String _recentKey = 'recent_searches';
   static const String _darkModeKey = 'dark_mode';
+  static const String _sponsorBlockKey = 'sponsor_block_enabled';
   static const String _likedKey = 'liked_videos';
   static const String _historyKey = 'watch_history';
+  static const String _playlistsKey = 'user_playlists';
+  static const String _downloadsKey = 'offline_downloads';
 
   final Box<dynamic> _box;
 
@@ -31,6 +36,17 @@ class PrefsRepository {
   }
 
   Future<void> setDarkMode(bool dark) => _box.put(_darkModeKey, dark);
+
+  // ------------------------------------------------------- sponsor block --
+
+  /// Defaults to enabled (`true`) so in-video sponsor ads are blocked automatically.
+  bool get sponsorBlockEnabled {
+    final value = _box.get(_sponsorBlockKey);
+    return value is bool ? value : true;
+  }
+
+  Future<void> setSponsorBlockEnabled(bool enabled) =>
+      _box.put(_sponsorBlockKey, enabled);
 
   // ------------------------------------------------------------- quality --
 
@@ -100,6 +116,170 @@ class PrefsRepository {
   }
 
   Future<void> clearHistory() => _box.delete(_historyKey);
+
+  // ----------------------------------------------------------- playlists --
+
+  List<UserPlaylist> get playlists {
+    final raw = _box.get(_playlistsKey);
+    if (raw is! List) return <UserPlaylist>[];
+    final result = <UserPlaylist>[];
+    for (final entry in raw) {
+      final p = UserPlaylist.fromMap(entry);
+      if (p != null) result.add(p);
+    }
+    return result;
+  }
+
+  Future<List<UserPlaylist>> createPlaylist(
+    String name, {
+    VideoItem? initialVideo,
+  }) async {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return playlists;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final created = UserPlaylist(
+      id: 'pl_$now',
+      name: trimmed,
+      items: initialVideo == null ? const <VideoItem>[] : <VideoItem>[initialVideo],
+      createdAtMs: now,
+    );
+    final updated = <UserPlaylist>[created, ...playlists];
+    await _writePlaylists(updated);
+    return updated;
+  }
+
+  Future<List<UserPlaylist>> renamePlaylist(String id, String newName) async {
+    final trimmed = newName.trim();
+    if (trimmed.isEmpty) return playlists;
+    final updated = <UserPlaylist>[
+      for (final p in playlists) p.id == id ? p.copyWith(name: trimmed) : p,
+    ];
+    await _writePlaylists(updated);
+    return updated;
+  }
+
+  Future<List<UserPlaylist>> deletePlaylist(String id) async {
+    final updated = <UserPlaylist>[
+      for (final p in playlists)
+        if (p.id != id) p,
+    ];
+    await _writePlaylists(updated);
+    return updated;
+  }
+
+  Future<List<UserPlaylist>> toggleVideoInPlaylist(
+    String playlistId,
+    VideoItem video,
+  ) async {
+    final updated = <UserPlaylist>[
+      for (final p in playlists)
+        if (p.id == playlistId)
+          p.copyWith(
+            items: p.containsVideo(video.id)
+                ? <VideoItem>[
+                    for (final item in p.items)
+                      if (item.id != video.id) item,
+                  ]
+                : <VideoItem>[...p.items, video],
+          )
+        else
+          p,
+    ];
+    await _writePlaylists(updated);
+    return updated;
+  }
+
+  Future<List<UserPlaylist>> removeVideoFromPlaylist(
+    String playlistId,
+    String videoId,
+  ) async {
+    final updated = <UserPlaylist>[
+      for (final p in playlists)
+        if (p.id == playlistId)
+          p.copyWith(
+            items: <VideoItem>[
+              for (final item in p.items)
+                if (item.id != videoId) item,
+            ],
+          )
+        else
+          p,
+    ];
+    await _writePlaylists(updated);
+    return updated;
+  }
+
+  Future<List<UserPlaylist>> reorderPlaylist(
+    String playlistId,
+    int oldIndex,
+    int newIndex,
+  ) async {
+    final updated = <UserPlaylist>[];
+    for (final p in playlists) {
+      if (p.id == playlistId &&
+          oldIndex >= 0 &&
+          oldIndex < p.items.length &&
+          newIndex >= 0 &&
+          newIndex < p.items.length &&
+          oldIndex != newIndex) {
+        final copy = List<VideoItem>.of(p.items);
+        final moved = copy.removeAt(oldIndex);
+        copy.insert(newIndex, moved);
+        updated.add(p.copyWith(items: copy));
+      } else {
+        updated.add(p);
+      }
+    }
+    await _writePlaylists(updated);
+    return updated;
+  }
+
+  Future<void> _writePlaylists(List<UserPlaylist> list) =>
+      _box.put(_playlistsKey, <Map<String, dynamic>>[for (final p in list) p.toMap()]);
+
+  // ----------------------------------------------------------- downloads --
+
+  List<DownloadItem> get downloads {
+    final raw = _box.get(_downloadsKey);
+    if (raw is! List) return <DownloadItem>[];
+    final result = <DownloadItem>[];
+    for (final entry in raw) {
+      final d = DownloadItem.fromMap(entry);
+      if (d != null) result.add(d);
+    }
+    return result;
+  }
+
+  DownloadItem? findDownload(String videoId) {
+    for (final d in downloads) {
+      if (d.video.id == videoId) return d;
+    }
+    return null;
+  }
+
+  Future<List<DownloadItem>> saveDownload(DownloadItem item) async {
+    final updated = <DownloadItem>[
+      item,
+      for (final d in downloads)
+        if (d.video.id != item.video.id) d,
+    ];
+    await _writeDownloads(updated);
+    return updated;
+  }
+
+  Future<List<DownloadItem>> removeDownload(String videoId) async {
+    final updated = <DownloadItem>[
+      for (final d in downloads)
+        if (d.video.id != videoId) d,
+    ];
+    await _writeDownloads(updated);
+    return updated;
+  }
+
+  Future<void> _writeDownloads(List<DownloadItem> list) =>
+      _box.put(_downloadsKey, <Map<String, dynamic>>[for (final d in list) d.toMap()]);
+
+  // ------------------------------------------------------------ helpers --
 
   List<VideoItem> _readVideoList(String key) {
     final raw = _box.get(key);

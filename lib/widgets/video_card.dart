@@ -15,6 +15,8 @@ class VideoCard extends StatelessWidget {
     this.onPlayNext,
     this.onAddToQueue,
     this.onPlayAudio,
+    this.onSaveToPlaylist,
+    this.onDownload,
     this.onToggleLike,
     this.isLiked = false,
   });
@@ -24,6 +26,8 @@ class VideoCard extends StatelessWidget {
   final VoidCallback? onPlayNext;
   final VoidCallback? onAddToQueue;
   final VoidCallback? onPlayAudio;
+  final VoidCallback? onSaveToPlaylist;
+  final VoidCallback? onDownload;
   final VoidCallback? onToggleLike;
   final bool isLiked;
 
@@ -40,6 +44,8 @@ class VideoCard extends StatelessWidget {
     final hasMenu = onPlayNext != null ||
         onAddToQueue != null ||
         onPlayAudio != null ||
+        onSaveToPlaylist != null ||
+        onDownload != null ||
         onToggleLike != null;
 
     return InkWell(
@@ -137,11 +143,25 @@ class VideoCard extends StatelessWidget {
                           onPlayNext?.call();
                         case _CardAction.addToQueue:
                           onAddToQueue?.call();
+                        case _CardAction.saveToPlaylist:
+                          onSaveToPlaylist?.call();
+                        case _CardAction.download:
+                          onDownload?.call();
                         case _CardAction.toggleLike:
                           onToggleLike?.call();
                       }
                     },
                     itemBuilder: (context) => <PopupMenuEntry<_CardAction>>[
+                      if (onSaveToPlaylist != null)
+                        const PopupMenuItem<_CardAction>(
+                          value: _CardAction.saveToPlaylist,
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.playlist_add_rounded),
+                            title: Text('Save to playlist'),
+                          ),
+                        ),
                       if (onPlayAudio != null)
                         const PopupMenuItem<_CardAction>(
                           value: _CardAction.playAudio,
@@ -172,6 +192,16 @@ class VideoCard extends StatelessWidget {
                             title: Text('Add to queue'),
                           ),
                         ),
+                      if (onDownload != null)
+                        const PopupMenuItem<_CardAction>(
+                          value: _CardAction.download,
+                          child: ListTile(
+                            dense: true,
+                            contentPadding: EdgeInsets.zero,
+                            leading: Icon(Icons.download_outlined),
+                            title: Text('Download offline'),
+                          ),
+                        ),
                       if (onToggleLike != null)
                         PopupMenuItem<_CardAction>(
                           value: _CardAction.toggleLike,
@@ -197,4 +227,4 @@ class VideoCard extends StatelessWidget {
   }
 }
 
-enum _CardAction { playAudio, playNext, addToQueue, toggleLike }
+enum _CardAction { playAudio, playNext, addToQueue, saveToPlaylist, download, toggleLike }

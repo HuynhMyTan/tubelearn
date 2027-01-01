@@ -8,8 +8,8 @@ import '../../data/models/video_item.dart';
 import '../player/player_screen.dart';
 
 /// Starts playing `items[index]` (with the whole list as the queue) and opens
-/// the player. If that video is already playing (and mode/shuffle isn't changing),
-/// only the screen is opened.
+/// the player. When [playlistName] is provided, the player locks strictly to
+/// that playlist's items.
 void playFromList(
   BuildContext context,
   WidgetRef ref,
@@ -17,12 +17,15 @@ void playFromList(
   int index, {
   bool shuffle = false,
   bool? audioOnly,
+  String? playlistName,
 }) {
   if (items.isEmpty) return;
   final handler = ref.read(audioHandlerProvider);
   final navigator = Navigator.of(context);
   final safeIndex = index.clamp(0, items.length - 1);
-  final sameVideo = !shuffle && handler.mediaItem.value?.id == items[safeIndex].id;
+  final sameVideo = !shuffle &&
+      playlistName == handler.activePlaylistName &&
+      handler.mediaItem.value?.id == items[safeIndex].id;
 
   if (!sameVideo) {
     unawaited(
@@ -31,6 +34,7 @@ void playFromList(
         safeIndex,
         shuffle: shuffle,
         audioOnly: audioOnly,
+        playlistName: playlistName,
       ),
     );
   } else if (audioOnly != null) {

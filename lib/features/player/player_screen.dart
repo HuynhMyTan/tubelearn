@@ -11,17 +11,24 @@ import '../../core/constants.dart';
 import '../../core/format.dart';
 import '../../core/providers.dart';
 import '../../core/theme.dart';
+import '../../data/models/download_item.dart';
 import '../../data/models/stream_models.dart';
+import '../../data/models/video_details.dart';
 import '../../data/models/video_item.dart';
 import '../../player/tube_audio_handler.dart';
 import '../../widgets/hmt_logo.dart';
+import '../../widgets/save_to_playlist_sheet.dart';
+import '../../widgets/video_card.dart';
 import 'open_player.dart';
 
-/// Dual-mode YouTube Watch + YouTube Music player screen.
+/// Authentic YouTube Watch + YouTube Music player screen.
 ///
-/// Users can switch smoothly between **Video** (16:9 YouTube player with custom
-/// tap/double-tap controls & landscape fullscreen) and **Audio** (YouTube Music
-/// album-art view with video track disabled to save battery).
+/// * **Video mode:** pinned edge-to-edge 16:9 player at top with single-tap
+///   controls, double-tap ±10s seek, long-press 2x speed, left/right vertical
+///   swipe for brightness/volume, description sheet, comments sheet, strict
+///   Playlist panel (when launched from a playlist), and Related Videos below.
+/// * **Audio mode:** YouTube Music full album-art experience with video track
+///   disabled to save battery & data.
 class PlayerScreen extends ConsumerStatefulWidget {
   const PlayerScreen({super.key});
 
@@ -32,21 +39,55 @@ class PlayerScreen extends ConsumerStatefulWidget {
 class _PlayerScreenState extends ConsumerState<PlayerScreen> {
   bool _controlsVisible = true;
   bool _fullscreen = false;
+  bool _queueExpanded = false;
+
+  // Double-tap seek feedback
   String? _seekFeedback;
   bool _seekFeedbackRight = true;
+
+  // Long-press 2x speed hold
+  bool _holding2x = false;
+  double _speedBeforeHold = 1.0;
+
+  // Swipe brightness (0.2..1.0) & volume (0..100)
+  double _brightness = 1.0;
+  String? _gestureHudText;
+  IconData? _gestureHudIcon;
+
+  // SponsorBlock / Sleep timer toast notice
+  String? _noticeBanner;
+  StreamSubscription<String>? _noticeSub;
+
   Timer? _hideControlsTimer;
   Timer? _seekFeedbackTimer;
+  Timer? _gestureHudTimer;
+  Timer? _noticeTimer;
 
   @override
   void initState() {
     super.initState();
     _scheduleControlsHide();
+    final handler = ref.read(audioHandlerProvider);
+    _noticeSub = handler.noticeStream.listen((msg) {
+      if (!mounted) return;
+      _noticeTimer?.cancel();
+      setState(() => _noticeBanner = msg);
+      _noticeTimer = Timer(const Duration(seconds: 3), () {
+        if (mounted) setState(() => _noticeBanner = null);
+      });
+    });
   }
 
   @override
   void dispose() {
     _hideControlsTimer?.cancel();
     _seekFeedbackTimer?.cancel();
+    _gestureHudTimer?.cancel();
+    _noticeTimer?.cancel();
+    unawaited(_noticeSub?.cancel());
+    if (_holding2x) {
+      unawaited(ref.read(audioHandlerProvider).setSpeed(_speedBeforeHold));
+    }
     if (_fullscreen) {
       unawaited(_restoreSystemChrome());
     }
@@ -81,6 +122,63 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     });
     _seekFeedbackTimer = Timer(const Duration(milliseconds: 700), () {
       if (mounted) setState(() => _seekFeedback = null);
+    });
+  }
+
+  void _startHold2x() {
+    if (_holding2x) return;
+    final handler = ref.read(audioHandlerProvider);
+    _speedBeforeHold = handler.player.state.rate;
+    setState(() {
+      _holding2x = true;
+      _controlsVisible = false;
+    });
+    unawaited(handler.setSpeed(2.0));
+  }
+
+  void _endHold2x() {
+    if (!_holding2x) return;
+    setState(() => _holding2x = false);
+    unawaited(ref.read(audioHandlerProvider).setSpeed(_speedBeforeHold));
+  }
+
+  void _handleVerticalDrag({required bool isRightSide, required double deltaDy}) {
+    final change = -deltaDy / 180;
+    if (isRightSide) {
+      final handler = ref.read(audioHandlerProvider);
+      final nextVol = (handler.volume + change * 100).clamp(0.0, 100.0);
+      unawaited(handler.setVolume(nextVol));
+      _showGestureHud(
+        nextVol < 1
+            ? Icons.volume_off_rounded
+            : nextVol < 50
+                ? Icons.volume_down_rounded
+                : Icons.volume_up_rounded,
+        '${nextVol.round()}%',
+      );
+    } else {
+      final nextBright = (_brightness + change).clamp(0.2, 1.0);
+      setState(() => _brightness = nextBright);
+      _showGestureHud(
+        Icons.brightness_6_rounded,
+        '${(nextBright * 100).round()}%',
+      );
+    }
+  }
+
+  void _showGestureHud(IconData icon, String label) {
+    _gestureHudTimer?.cancel();
+    setState(() {
+      _gestureHudIcon = icon;
+      _gestureHudText = label;
+    });
+    _gestureHudTimer = Timer(const Duration(milliseconds: 800), () {
+      if (mounted) {
+        setState(() {
+          _gestureHudText = null;
+          _gestureHudIcon = null;
+        });
+      }
     });
   }
 
@@ -121,8 +219,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final audioOnly = ref.watch(audioOnlyProvider).value ?? false;
     final repeatMode = ref.watch(repeatModeProvider).value ?? PlaybackRepeatMode.off;
     final speed = ref.watch(speedProvider).value ?? 1.0;
+    final activePlaylist = ref.watch(activePlaylistProvider).value;
+    final sleepTimer = ref.watch(sleepTimerProvider).value ?? SleepTimerStatus.off;
     final likedList = ref.watch(likedVideosProvider);
-    final isLiked = item != null && likedList.any((v) => v.id == item.id);
+    final downloads = ref.watch(downloadsProvider).value ?? const <DownloadItem>[];
+    final dlProgressMap =
+        ref.watch(downloadProgressProvider).value ?? const <String, double>{};
+
+    final videoId = item?.id;
+    final detailsAsync =
+        videoId == null ? null : ref.watch(videoDetailsProvider(videoId));
+    final details = detailsAsync?.value;
+
+    final isLiked = videoId != null && likedList.any((v) => v.id == videoId);
+    final isDownloaded = videoId != null && downloads.any((d) => d.video.id == videoId);
+    final downloadProgress = videoId == null ? null : dlProgressMap[videoId];
 
     final processing = state?.processingState;
     final busy = processing == AudioProcessingState.loading ||
@@ -131,6 +242,9 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
         processing == AudioProcessingState.error ? state?.errorMessage : null;
     final playing = state?.playing ?? false;
     final currentIndex = state?.queueIndex;
+
+    final currentVideo = details?.video ??
+        (item == null ? null : VideoItem.fromMediaItem(item));
 
     if (_fullscreen && !audioOnly) {
       return PopScope(
@@ -147,6 +261,8 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               busy: busy,
               error: error,
               quality: quality,
+              audioOnly: audioOnly,
+              sleepTimer: sleepTimer,
               isFullscreen: true,
             ),
           ),
@@ -156,30 +272,40 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
     final theme = Theme.of(context);
 
-    return Scaffold(
-      appBar: AppBar(
-        leading: IconButton(
-          tooltip: 'Minimize',
-          icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
-          onPressed: () => Navigator.of(context).maybePop(),
-        ),
-        centerTitle: true,
-        title: _ModeTogglePill(
-          audioOnly: audioOnly,
-          onChanged: (toAudio) => unawaited(handler.setAudioOnly(toAudio)),
-        ),
-        actions: [
-          if (quality.heights.isNotEmpty)
+    // --- Audio (YouTube Music) Mode ---
+    if (audioOnly) {
+      return Scaffold(
+        appBar: AppBar(
+          leading: IconButton(
+            tooltip: 'Minimize',
+            icon: const Icon(Icons.keyboard_arrow_down_rounded, size: 30),
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
+          centerTitle: true,
+          title: _ModeTogglePill(
+            audioOnly: true,
+            onChanged: (toAudio) => unawaited(handler.setAudioOnly(toAudio)),
+          ),
+          actions: [
             IconButton(
-              tooltip: 'Video quality',
-              icon: const Icon(Icons.tune_rounded),
-              onPressed: () => _showQualitySheet(context, handler, quality),
+              tooltip: 'Sleep timer',
+              icon: Icon(
+                Icons.bedtime_outlined,
+                color: sleepTimer.isActive ? YtColors.red : null,
+              ),
+              onPressed: () => _showSleepTimerSheet(context, handler, sleepTimer),
             ),
-        ],
-      ),
-      body: CustomScrollView(
-        slivers: [
-          if (audioOnly)
+          ],
+        ),
+        body: CustomScrollView(
+          slivers: [
+            if (_noticeBanner != null)
+              SliverToBoxAdapter(
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+                  child: _NoticePill(text: _noticeBanner!),
+                ),
+              ),
             SliverToBoxAdapter(
               child: _MusicNowPlayingSection(
                 item: item,
@@ -189,19 +315,74 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 error: error,
                 isLiked: isLiked,
                 repeatMode: repeatMode,
-                onToggleLike: item == null
+                onToggleLike: currentVideo == null
                     ? null
-                    : () => unawaited(
-                          toggleLikeVideo(
-                            context,
-                            ref,
-                            VideoItem.fromMediaItem(item),
-                          ),
-                        ),
+                    : () => unawaited(toggleLikeVideo(context, ref, currentVideo)),
               ),
-            )
-          else ...[
+            ),
             SliverToBoxAdapter(
+              child: _ActionPillRow(
+                isLiked: isLiked,
+                isDownloaded: isDownloaded,
+                downloadProgress: downloadProgress,
+                audioOnly: true,
+                quality: quality,
+                speed: speed,
+                repeatMode: repeatMode,
+                sleepTimer: sleepTimer,
+                onToggleLike: currentVideo == null
+                    ? null
+                    : () => unawaited(toggleLikeVideo(context, ref, currentVideo)),
+                onSaveToPlaylist: currentVideo == null
+                    ? null
+                    : () => showSaveToPlaylistSheet(context, ref, currentVideo),
+                onDownload: currentVideo == null
+                    ? null
+                    : () => showDownloadSheet(context, ref, currentVideo),
+                onToggleAudioOnly: () => unawaited(handler.setAudioOnly(false)),
+                onPickQuality: quality.heights.isEmpty
+                    ? null
+                    : () => _showQualitySheet(context, handler, quality),
+                onPickSpeed: () => _showSpeedSheet(context, handler, speed),
+                onPickSleepTimer: () =>
+                    _showSleepTimerSheet(context, handler, sleepTimer),
+                onCycleRepeat: handler.cyclePlaybackRepeatMode,
+              ),
+            ),
+            ..._buildQueueSlivers(
+              context: context,
+              theme: theme,
+              handler: handler,
+              queue: queue,
+              currentIndex: currentIndex,
+              repeatMode: repeatMode,
+              title: activePlaylist ?? 'Up next',
+              isPlaylistMode: activePlaylist != null,
+            ),
+            const SliverToBoxAdapter(child: SizedBox(height: 28)),
+          ],
+        ),
+      );
+    }
+
+    // --- Authentic YouTube Watch Mode (Pinned 16:9 video right at top!) ---
+    final metaLine = <String>[
+      if (details != null && details.video.viewCount > 0)
+        formatViews(details.video.viewCount),
+      if (details?.video.publishedText != null &&
+          details!.video.publishedText!.isNotEmpty)
+        details.video.publishedText!,
+      if (isDownloaded) 'Offline ready',
+    ].join(' • ');
+
+    return Scaffold(
+      body: Column(
+        children: [
+          // Pinned edge-to-edge 16:9 YouTube player right below status bar
+          ColoredBox(
+            color: Colors.black,
+            child: SafeArea(
+              bottom: false,
               child: AspectRatio(
                 aspectRatio: 16 / 9,
                 child: _buildVideoSurface(
@@ -210,28 +391,77 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   busy: busy,
                   error: error,
                   quality: quality,
+                  audioOnly: false,
+                  sleepTimer: sleepTimer,
                   isFullscreen: false,
                 ),
               ),
             ),
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 16, 6),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      item?.title ?? '',
-                      style: theme.textTheme.titleMedium?.copyWith(
-                        fontSize: 18,
-                        fontWeight: FontWeight.w700,
-                        height: 1.25,
+          ),
+
+          // Scrollable YouTube Watch content underneath
+          Expanded(
+            child: CustomScrollView(
+              slivers: [
+                // Title + expandable "...more" description trigger
+                SliverToBoxAdapter(
+                  child: InkWell(
+                    onTap: () => _showDescriptionSheet(
+                      context,
+                      item,
+                      details,
+                    ),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(14, 12, 14, 6),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            item?.title ?? '',
+                            style: theme.textTheme.titleMedium?.copyWith(
+                              fontSize: 18,
+                              fontWeight: FontWeight.w700,
+                              height: 1.25,
+                            ),
+                          ),
+                          const SizedBox(height: 5),
+                          Row(
+                            children: [
+                              if (metaLine.isNotEmpty)
+                                Flexible(
+                                  child: Text(
+                                    metaLine,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: theme.textTheme.bodySmall?.copyWith(
+                                      color: theme.colorScheme.onSurfaceVariant,
+                                      fontSize: 12.5,
+                                    ),
+                                  ),
+                                ),
+                              if (metaLine.isNotEmpty) const SizedBox(width: 6),
+                              Text(
+                                '...more',
+                                style: theme.textTheme.bodySmall?.copyWith(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
-                    const SizedBox(height: 10),
-                    Row(
+                  ),
+                ),
+
+                // Channel row (just like YouTube mobile)
+                SliverToBoxAdapter(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 6, 14, 6),
+                    child: Row(
                       children: [
-                        ChannelAvatar(channel: item?.artist ?? '', radius: 16),
+                        ChannelAvatar(channel: item?.artist ?? '', radius: 17),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Text(
@@ -239,201 +469,387 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.bodyMedium?.copyWith(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        FilledButton.tonalIcon(
+                          style: FilledButton.styleFrom(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 6,
+                            ),
+                            minimumSize: Size.zero,
+                          ),
+                          icon: const Icon(Icons.headphones_rounded, size: 16),
+                          label: const Text(
+                            'Audio',
+                            style: TextStyle(
+                              fontSize: 12.5,
                               fontWeight: FontWeight.w600,
                             ),
                           ),
+                          onPressed: () => unawaited(handler.setAudioOnly(true)),
                         ),
-                        if (quality.selected != null)
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 3,
-                            ),
-                            decoration: BoxDecoration(
-                              color: theme.colorScheme.surfaceContainerHighest,
-                              borderRadius: BorderRadius.circular(6),
-                            ),
-                            child: Text(
-                              '${quality.selected}p',
-                              style: theme.textTheme.labelSmall?.copyWith(
-                                fontWeight: FontWeight.w700,
+                      ],
+                    ),
+                  ),
+                ),
+
+                // Action Pills Row
+                SliverToBoxAdapter(
+                  child: _ActionPillRow(
+                    isLiked: isLiked,
+                    isDownloaded: isDownloaded,
+                    downloadProgress: downloadProgress,
+                    audioOnly: false,
+                    quality: quality,
+                    speed: speed,
+                    repeatMode: repeatMode,
+                    sleepTimer: sleepTimer,
+                    onToggleLike: currentVideo == null
+                        ? null
+                        : () =>
+                            unawaited(toggleLikeVideo(context, ref, currentVideo)),
+                    onSaveToPlaylist: currentVideo == null
+                        ? null
+                        : () => showSaveToPlaylistSheet(context, ref, currentVideo),
+                    onDownload: currentVideo == null
+                        ? null
+                        : () => showDownloadSheet(context, ref, currentVideo),
+                    onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
+                    onPickQuality: quality.heights.isEmpty
+                        ? null
+                        : () => _showQualitySheet(context, handler, quality),
+                    onPickSpeed: () => _showSpeedSheet(context, handler, speed),
+                    onPickSleepTimer: () =>
+                        _showSleepTimerSheet(context, handler, sleepTimer),
+                    onCycleRepeat: handler.cyclePlaybackRepeatMode,
+                  ),
+                ),
+
+                // YouTube-style Comments Preview Card
+                SliverToBoxAdapter(
+                  child: _CommentsPreviewCard(
+                    detailsAsync: detailsAsync,
+                    onTap: () {
+                      if (details != null) {
+                        _showCommentsSheet(context, details);
+                      }
+                    },
+                  ),
+                ),
+
+                // Strict Playlist mode -> show ONLY this playlist's tracks!
+                if (activePlaylist != null)
+                  ..._buildQueueSlivers(
+                    context: context,
+                    theme: theme,
+                    handler: handler,
+                    queue: queue,
+                    currentIndex: currentIndex,
+                    repeatMode: repeatMode,
+                    title: activePlaylist,
+                    isPlaylistMode: true,
+                  )
+                else ...[
+                  // Standalone Watch mode -> collapsible Queue pill + Related Videos (YouTube-style!)
+                  if (queue.length > 1)
+                    SliverToBoxAdapter(
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+                        child: Material(
+                          color: theme.colorScheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(12),
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () =>
+                                setState(() => _queueExpanded = !_queueExpanded),
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                children: [
+                                  const Icon(Icons.queue_music_rounded, size: 20),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      'Up next queue • ${(currentIndex ?? 0) + 1}/${queue.length}',
+                                      style: theme.textTheme.bodyMedium?.copyWith(
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                  ),
+                                  Icon(
+                                    _queueExpanded
+                                        ? Icons.keyboard_arrow_up
+                                        : Icons.keyboard_arrow_down,
+                                  ),
+                                ],
                               ),
                             ),
                           ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ],
-
-          // --- Scrollable YouTube-style Action Pills ---
-          SliverToBoxAdapter(
-            child: _ActionPillRow(
-              isLiked: isLiked,
-              audioOnly: audioOnly,
-              quality: quality,
-              speed: speed,
-              repeatMode: repeatMode,
-              onToggleLike: item == null
-                  ? null
-                  : () => unawaited(
-                        toggleLikeVideo(
-                          context,
-                          ref,
-                          VideoItem.fromMediaItem(item),
                         ),
                       ),
-              onToggleAudioOnly: () =>
-                  unawaited(handler.setAudioOnly(!audioOnly)),
-              onPickQuality: quality.heights.isEmpty
-                  ? null
-                  : () => _showQualitySheet(context, handler, quality),
-              onPickSpeed: () => _showSpeedSheet(context, handler, speed),
-              onCycleRepeat: handler.cyclePlaybackRepeatMode,
-              onShuffle: queue.length > 2 ? handler.shuffleUpcoming : null,
+                    ),
+                  if (_queueExpanded && queue.isNotEmpty)
+                    ..._buildQueueSlivers(
+                      context: context,
+                      theme: theme,
+                      handler: handler,
+                      queue: queue,
+                      currentIndex: currentIndex,
+                      repeatMode: repeatMode,
+                      title: 'Queue',
+                      isPlaylistMode: false,
+                    ),
+                  ..._buildRelatedSlivers(
+                    context: context,
+                    theme: theme,
+                    detailsAsync: detailsAsync,
+                    likedList: likedList,
+                  ),
+                ],
+                const SliverToBoxAdapter(child: SizedBox(height: 28)),
+              ],
             ),
           ),
+        ],
+      ),
+    );
+  }
 
-          // --- Up Next / Queue ---
-          if (queue.isNotEmpty) ...[
-            SliverToBoxAdapter(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 14, 8, 4),
-                child: Row(
+  List<Widget> _buildQueueSlivers({
+    required BuildContext context,
+    required ThemeData theme,
+    required TubeAudioHandler handler,
+    required List<MediaItem> queue,
+    required int? currentIndex,
+    required PlaybackRepeatMode repeatMode,
+    required String title,
+    required bool isPlaylistMode,
+  }) {
+    if (queue.isEmpty) return const <Widget>[];
+    final positionText =
+        currentIndex != null ? '${currentIndex + 1} / ${queue.length}' : '${queue.length}';
+    return <Widget>[
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 8, 4),
+          child: Row(
+            children: [
+              if (isPlaylistMode) ...[
+                const Icon(Icons.playlist_play_rounded, color: YtColors.red, size: 22),
+                const SizedBox(width: 6),
+              ],
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      'Up next',
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: theme.textTheme.titleSmall?.copyWith(
                         fontWeight: FontWeight.w700,
                         fontSize: 15,
                       ),
                     ),
-                    const SizedBox(width: 6),
                     Text(
-                      '(${queue.length})',
-                      style: theme.textTheme.bodySmall?.copyWith(
+                      isPlaylistMode
+                          ? 'Playlist • $positionText (only playing items in this list)'
+                          : '$positionText in queue',
+                      style: theme.textTheme.labelSmall?.copyWith(
                         color: theme.colorScheme.onSurfaceVariant,
                       ),
-                    ),
-                    const Spacer(),
-                    IconButton(
-                      tooltip: 'Repeat mode',
-                      icon: Icon(
-                        repeatMode == PlaybackRepeatMode.one
-                            ? Icons.repeat_one_rounded
-                            : Icons.repeat_rounded,
-                        size: 20,
-                        color: repeatMode == PlaybackRepeatMode.off
-                            ? theme.colorScheme.onSurfaceVariant
-                            : YtColors.red,
-                      ),
-                      onPressed: handler.cyclePlaybackRepeatMode,
-                    ),
-                    IconButton(
-                      tooltip: 'Shuffle queue',
-                      icon: Icon(
-                        Icons.shuffle_rounded,
-                        size: 20,
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                      onPressed: queue.length > 2 ? handler.shuffleUpcoming : null,
                     ),
                   ],
                 ),
               ),
-            ),
-            SliverReorderableList(
-              itemCount: queue.length,
-              onReorderItem: handler.moveQueueItem,
-              itemBuilder: (context, i) {
-                final q = queue[i];
-                final isCurrent = i == currentIndex;
-                return Material(
-                  key: ObjectKey(q),
-                  color: isCurrent
-                      ? theme.colorScheme.surfaceContainerHigh
-                      : Colors.transparent,
-                  child: ListTile(
-                    contentPadding: const EdgeInsets.fromLTRB(14, 2, 6, 2),
-                    leading: SizedBox(
-                      width: 84,
-                      height: 47,
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            if (q.artUri == null)
-                              ColoredBox(
-                                color: theme.colorScheme.surfaceContainerHighest,
-                              )
-                            else
-                              CachedNetworkImage(
-                                imageUrl: q.artUri.toString(),
-                                fit: BoxFit.cover,
-                                errorWidget: (context, url, error) => ColoredBox(
-                                  color: theme.colorScheme.surfaceContainerHighest,
-                                ),
-                              ),
-                            if (isCurrent)
-                              const ColoredBox(
-                                color: Color(0x99000000),
-                                child: Center(
-                                  child: Icon(
-                                    Icons.equalizer_rounded,
-                                    color: YtColors.red,
-                                    size: 22,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                    title: Text(
-                      q.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(
-                        fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
-                      ),
-                    ),
-                    subtitle: Text(
-                      q.artist ?? '',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall?.copyWith(
-                        color: theme.colorScheme.onSurfaceVariant,
-                      ),
-                    ),
-                    trailing: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          tooltip: 'Remove from queue',
-                          icon: const Icon(Icons.close, size: 18),
-                          onPressed: () => handler.removeQueueItemAt(i),
-                        ),
-                        ReorderableDragStartListener(
-                          index: i,
-                          child: const Padding(
-                            padding: EdgeInsets.all(6),
-                            child: Icon(Icons.drag_handle_rounded, size: 20),
+              IconButton(
+                tooltip: 'Repeat mode',
+                icon: Icon(
+                  repeatMode == PlaybackRepeatMode.one
+                      ? Icons.repeat_one_rounded
+                      : Icons.repeat_rounded,
+                  size: 20,
+                  color: repeatMode == PlaybackRepeatMode.off
+                      ? theme.colorScheme.onSurfaceVariant
+                      : YtColors.red,
+                ),
+                onPressed: handler.cyclePlaybackRepeatMode,
+              ),
+              IconButton(
+                tooltip: 'Shuffle queue',
+                icon: Icon(
+                  Icons.shuffle_rounded,
+                  size: 20,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+                onPressed: queue.length > 2 ? handler.shuffleUpcoming : null,
+              ),
+            ],
+          ),
+        ),
+      ),
+      SliverReorderableList(
+        itemCount: queue.length,
+        onReorderItem: handler.moveQueueItem,
+        itemBuilder: (context, i) {
+          final q = queue[i];
+          final isCurrent = i == currentIndex;
+          return Material(
+            key: ObjectKey(q),
+            color: isCurrent
+                ? theme.colorScheme.surfaceContainerHigh
+                : Colors.transparent,
+            child: ListTile(
+              contentPadding: const EdgeInsets.fromLTRB(14, 2, 6, 2),
+              leading: SizedBox(
+                width: 84,
+                height: 47,
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(6),
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (q.artUri == null)
+                        ColoredBox(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                        )
+                      else
+                        CachedNetworkImage(
+                          imageUrl: q.artUri.toString(),
+                          fit: BoxFit.cover,
+                          errorWidget: (context, url, error) => ColoredBox(
+                            color: theme.colorScheme.surfaceContainerHighest,
                           ),
                         ),
-                      ],
-                    ),
-                    onTap: () => handler.skipToQueueItem(i),
+                      if (isCurrent)
+                        const ColoredBox(
+                          color: Color(0x99000000),
+                          child: Center(
+                            child: Icon(
+                              Icons.equalizer_rounded,
+                              color: YtColors.red,
+                              size: 22,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-                );
-              },
+                ),
+              ),
+              title: Text(
+                q.title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+              subtitle: Text(
+                q.artist ?? '',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Remove from queue',
+                    icon: const Icon(Icons.close, size: 18),
+                    onPressed: () => handler.removeQueueItemAt(i),
+                  ),
+                  ReorderableDragStartListener(
+                    index: i,
+                    child: const Padding(
+                      padding: EdgeInsets.all(6),
+                      child: Icon(Icons.drag_handle_rounded, size: 20),
+                    ),
+                  ),
+                ],
+              ),
+              onTap: () => handler.skipToQueueItem(i),
             ),
-          ],
-          const SliverToBoxAdapter(child: SizedBox(height: 28)),
-        ],
+          );
+        },
       ),
+    ];
+  }
+
+  List<Widget> _buildRelatedSlivers({
+    required BuildContext context,
+    required ThemeData theme,
+    required AsyncValue<VideoDetails>? detailsAsync,
+    required List<VideoItem> likedList,
+  }) {
+    if (detailsAsync == null) return const <Widget>[];
+    final likedIds = <String>{for (final v in likedList) v.id};
+    return detailsAsync.when(
+      loading: () => const <Widget>[
+        SliverToBoxAdapter(
+          child: Padding(
+            padding: EdgeInsets.all(24),
+            child: Center(child: CircularProgressIndicator()),
+          ),
+        ),
+      ],
+      error: (error, _) => const <Widget>[],
+      data: (details) {
+        if (details.related.isEmpty) return const <Widget>[];
+        return <Widget>[
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 14, 14, 8),
+              child: Text(
+                'Recommended next',
+                style: theme.textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                  fontSize: 15,
+                ),
+              ),
+            ),
+          ),
+          SliverList.builder(
+            itemCount: details.related.length,
+            itemBuilder: (context, index) {
+              final video = details.related[index];
+              return VideoCard(
+                video: video,
+                isLiked: likedIds.contains(video.id),
+                onTap: () => unawaited(
+                  ref.read(audioHandlerProvider).playVideos(
+                        details.related,
+                        index,
+                        audioOnly: false,
+                      ),
+                ),
+                onPlayAudio: () => unawaited(
+                  ref.read(audioHandlerProvider).playVideos(
+                        details.related,
+                        index,
+                        audioOnly: true,
+                      ),
+                ),
+                onPlayNext: () => playNextVideo(context, ref, video),
+                onAddToQueue: () => enqueueVideo(context, ref, video),
+                onSaveToPlaylist: () =>
+                    showSaveToPlaylistSheet(context, ref, video),
+                onDownload: () => showDownloadSheet(context, ref, video),
+                onToggleLike: () =>
+                    unawaited(toggleLikeVideo(context, ref, video)),
+              );
+            },
+          ),
+        ];
+      },
     );
   }
 
@@ -443,8 +859,12 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     required bool busy,
     required String? error,
     required QualityInfo quality,
+    required bool audioOnly,
+    required SleepTimerStatus sleepTimer,
     required bool isFullscreen,
   }) {
+    final dimAlpha = ((1.0 - _brightness) * 200).round().clamp(0, 180);
+
     return ColoredBox(
       color: Colors.black,
       child: Stack(
@@ -453,10 +873,18 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           Video(
             controller: handler.videoController,
             controls: NoVideoControls,
-            // Audio must keep going when the app is backgrounded.
             pauseUponEnteringBackgroundMode: false,
           ),
-          // Gesture layer: single tap toggles controls, double-tap left/right seeks ±10s.
+          // Software brightness dimmer layer
+          if (dimAlpha > 0)
+            IgnorePointer(
+              child: ColoredBox(color: Color.fromARGB(dimAlpha, 0, 0, 0)),
+            ),
+          // Interactive gesture layer:
+          // - Single tap: toggle controls
+          // - Double tap left/right: -10s / +10s
+          // - Long press: 2x speed hold
+          // - Vertical swipe left/right: brightness / volume
           Row(
             children: [
               Expanded(
@@ -464,6 +892,11 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   behavior: HitTestBehavior.translucent,
                   onTap: _toggleControls,
                   onDoubleTap: () => _handleDoubleTapSeek(false),
+                  onLongPressStart: (_) => _startHold2x(),
+                  onLongPressEnd: (_) => _endHold2x(),
+                  onLongPressCancel: _endHold2x,
+                  onVerticalDragUpdate: (d) =>
+                      _handleVerticalDrag(isRightSide: false, deltaDy: d.delta.dy),
                 ),
               ),
               Expanded(
@@ -471,10 +904,75 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   behavior: HitTestBehavior.translucent,
                   onTap: _toggleControls,
                   onDoubleTap: () => _handleDoubleTapSeek(true),
+                  onLongPressStart: (_) => _startHold2x(),
+                  onLongPressEnd: (_) => _endHold2x(),
+                  onLongPressCancel: _endHold2x,
+                  onVerticalDragUpdate: (d) =>
+                      _handleVerticalDrag(isRightSide: true, deltaDy: d.delta.dy),
                 ),
               ),
             ],
           ),
+          if (_holding2x)
+            const Align(
+              alignment: Alignment.topCenter,
+              child: Padding(
+                padding: EdgeInsets.only(top: 12),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Color(0xBB000000),
+                    borderRadius: BorderRadius.all(Radius.circular(20)),
+                  ),
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '2x',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                          ),
+                        ),
+                        SizedBox(width: 4),
+                        Icon(
+                          Icons.fast_forward_rounded,
+                          color: Colors.white,
+                          size: 16,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          if (_gestureHudText != null && _gestureHudIcon != null)
+            Center(
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                decoration: BoxDecoration(
+                  color: const Color(0xCC000000),
+                  borderRadius: BorderRadius.circular(24),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(_gestureHudIcon, color: Colors.white, size: 20),
+                    const SizedBox(width: 8),
+                    Text(
+                      _gestureHudText!,
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontWeight: FontWeight.w700,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
           if (_seekFeedback != null)
             Align(
               alignment:
@@ -510,18 +1008,30 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                 ),
               ),
             ),
-          if (_controlsVisible && error == null)
+          if (_noticeBanner != null)
+            Positioned(
+              left: 12,
+              bottom: 34,
+              child: _NoticePill(text: _noticeBanner!),
+            ),
+          if (_controlsVisible && error == null && !_holding2x)
             _VideoOverlayControls(
               handler: handler,
               playing: playing,
               busy: busy,
               quality: quality,
+              audioOnly: audioOnly,
+              sleepTimer: sleepTimer,
               isFullscreen: isFullscreen,
+              onMinimize: () => Navigator.of(context).maybePop(),
+              onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
               onInteraction: _scheduleControlsHide,
               onToggleFullscreen: () => unawaited(_setFullscreen(!isFullscreen)),
               onPickQuality: quality.heights.isEmpty
                   ? null
                   : () => _showQualitySheet(context, handler, quality),
+              onPickSleepTimer: () =>
+                  _showSleepTimerSheet(context, handler, sleepTimer),
             ),
           if (busy && !_controlsVisible && error == null)
             const Center(
@@ -531,6 +1041,214 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
             _PlaybackError(message: error, onRetry: () => handler.play()),
         ],
       ),
+    );
+  }
+
+  void _showDescriptionSheet(
+    BuildContext context,
+    MediaItem? item,
+    VideoDetails? details,
+  ) {
+    final theme = Theme.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.6,
+          maxChildSize: 0.9,
+          builder: (context, scrollController) {
+            return ListView(
+              controller: scrollController,
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'Description',
+                      style: theme.textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    IconButton(
+                      icon: const Icon(Icons.close),
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                    ),
+                  ],
+                ),
+                const Divider(),
+                const SizedBox(height: 8),
+                Text(
+                  item?.title ?? '',
+                  style: theme.textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceAround,
+                  children: [
+                    if (details?.likeCount != null)
+                      _StatBlock(
+                        value: formatViews(details!.likeCount!).replaceAll(' views', ''),
+                        label: 'Likes',
+                      ),
+                    if (details != null && details.video.viewCount > 0)
+                      _StatBlock(
+                        value: formatViews(details.video.viewCount)
+                            .replaceAll(' views', ''),
+                        label: 'Views',
+                      ),
+                    if (details?.video.publishedText != null &&
+                        details!.video.publishedText!.isNotEmpty)
+                      _StatBlock(
+                        value: details.video.publishedText!,
+                        label: 'Uploaded',
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                const Divider(),
+                const SizedBox(height: 12),
+                SelectableText(
+                  details == null
+                      ? 'Loading description...'
+                      : (details.description.isEmpty
+                          ? 'No description provided.'
+                          : details.description),
+                  style: theme.textTheme.bodyMedium?.copyWith(height: 1.45),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
+
+  void _showCommentsSheet(BuildContext context, VideoDetails details) {
+    final theme = Theme.of(context);
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (sheetContext) {
+        return DraggableScrollableSheet(
+          expand: false,
+          initialChildSize: 0.72,
+          maxChildSize: 0.92,
+          builder: (context, scrollController) {
+            return Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+                  child: Row(
+                    children: [
+                      Text(
+                        'Comments',
+                        style: theme.textTheme.titleMedium?.copyWith(
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      if (details.totalComments > 0)
+                        Text(
+                          '${details.totalComments}',
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: theme.colorScheme.onSurfaceVariant,
+                          ),
+                        ),
+                      const Spacer(),
+                      IconButton(
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.of(sheetContext).pop(),
+                      ),
+                    ],
+                  ),
+                ),
+                const Divider(height: 1),
+                Expanded(
+                  child: details.comments.isEmpty
+                      ? const Center(child: Text('No comments available'))
+                      : ListView.separated(
+                          controller: scrollController,
+                          padding: const EdgeInsets.symmetric(vertical: 8),
+                          itemCount: details.comments.length,
+                          separatorBuilder: (context, index) =>
+                              const Divider(height: 1, indent: 60),
+                          itemBuilder: (context, index) {
+                            final c = details.comments[index];
+                            return Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              child: Row(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  ChannelAvatar(channel: c.author, radius: 15),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${c.author} • ${c.publishedTime}',
+                                          style: theme.textTheme.labelSmall?.copyWith(
+                                            color:
+                                                theme.colorScheme.onSurfaceVariant,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          c.text,
+                                          style: theme.textTheme.bodyMedium?.copyWith(
+                                            height: 1.35,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 6),
+                                        Row(
+                                          children: [
+                                            Icon(
+                                              Icons.thumb_up_alt_outlined,
+                                              size: 14,
+                                              color: theme
+                                                  .colorScheme.onSurfaceVariant,
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '${c.likeCount}',
+                                              style: theme.textTheme.labelSmall
+                                                  ?.copyWith(
+                                                color: theme.colorScheme
+                                                    .onSurfaceVariant,
+                                              ),
+                                            ),
+                                            if (c.isHearted) ...[
+                                              const SizedBox(width: 10),
+                                              const Icon(
+                                                Icons.favorite,
+                                                size: 14,
+                                                color: YtColors.red,
+                                              ),
+                                            ],
+                                          ],
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 
@@ -603,6 +1321,209 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
           ),
         );
       },
+    );
+  }
+
+  void _showSleepTimerSheet(
+    BuildContext context,
+    TubeAudioHandler handler,
+    SleepTimerStatus current,
+  ) {
+    const minutes = <int>[15, 30, 45, 60];
+    showModalBottomSheet<void>(
+      context: context,
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const ListTile(
+                leading: Icon(Icons.bedtime_outlined),
+                title: Text(
+                  'Sleep timer',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+              for (final m in minutes)
+                ListTile(
+                  title: Text('$m minutes'),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    handler.setSleepTimer(Duration(minutes: m));
+                  },
+                ),
+              ListTile(
+                title: const Text('End of current video / track'),
+                trailing: current.endOfTrack
+                    ? const Icon(Icons.check, color: YtColors.red)
+                    : null,
+                onTap: () {
+                  Navigator.of(sheetContext).pop();
+                  handler.setSleepTimer(null, endOfTrack: true);
+                },
+              ),
+              if (current.isActive)
+                ListTile(
+                  leading: const Icon(Icons.timer_off_outlined, color: YtColors.red),
+                  title: const Text(
+                    'Turn off timer',
+                    style: TextStyle(color: YtColors.red),
+                  ),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    handler.cancelSleepTimer();
+                  },
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _NoticePill extends StatelessWidget {
+  const _NoticePill({required this.text});
+
+  final String text;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+      decoration: BoxDecoration(
+        color: const Color(0xDD181818),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: const Color(0x44FFFFFF)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          const Icon(Icons.shield_rounded, color: YtColors.red, size: 15),
+          const SizedBox(width: 6),
+          Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _StatBlock extends StatelessWidget {
+  const _StatBlock({required this.value, required this.label});
+
+  final String value;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Column(
+      children: [
+        Text(
+          value,
+          style: theme.textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          label,
+          style: theme.textTheme.labelSmall?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _CommentsPreviewCard extends StatelessWidget {
+  const _CommentsPreviewCard({
+    required this.detailsAsync,
+    required this.onTap,
+  });
+
+  final AsyncValue<VideoDetails>? detailsAsync;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final details = detailsAsync?.value;
+    final first =
+        details != null && details.comments.isNotEmpty ? details.comments.first : null;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
+      child: Material(
+        color: theme.colorScheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: details == null ? null : onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      'Comments',
+                      style: theme.textTheme.bodyMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    if (details != null && details.totalComments > 0)
+                      Text(
+                        '${details.totalComments}',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (detailsAsync == null || detailsAsync!.isLoading)
+                  Text(
+                    'Loading comments...',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else if (first == null)
+                  Text(
+                    'Comments are unavailable for this video.',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  )
+                else
+                  Row(
+                    children: [
+                      ChannelAvatar(channel: first.author, radius: 13),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          first.text,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: theme.textTheme.bodySmall?.copyWith(height: 1.3),
+                        ),
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }
@@ -679,16 +1600,21 @@ class _ModeTogglePill extends StatelessWidget {
   }
 }
 
-/// Custom YouTube-style overlay rendered over the 16:9 video surface.
+/// Custom YouTube-style overlay rendered directly over the pinned 16:9 video.
 class _VideoOverlayControls extends StatelessWidget {
   const _VideoOverlayControls({
     required this.handler,
     required this.playing,
     required this.busy,
     required this.quality,
+    required this.audioOnly,
+    required this.sleepTimer,
     required this.isFullscreen,
+    required this.onMinimize,
+    required this.onToggleAudioOnly,
     required this.onInteraction,
     required this.onToggleFullscreen,
+    required this.onPickSleepTimer,
     this.onPickQuality,
   });
 
@@ -696,9 +1622,14 @@ class _VideoOverlayControls extends StatelessWidget {
   final bool playing;
   final bool busy;
   final QualityInfo quality;
+  final bool audioOnly;
+  final SleepTimerStatus sleepTimer;
   final bool isFullscreen;
+  final VoidCallback onMinimize;
+  final VoidCallback onToggleAudioOnly;
   final VoidCallback onInteraction;
   final VoidCallback onToggleFullscreen;
+  final VoidCallback onPickSleepTimer;
   final VoidCallback? onPickQuality;
 
   @override
@@ -709,46 +1640,81 @@ class _VideoOverlayControls extends StatelessWidget {
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
           colors: <Color>[
-            Color(0x99000000),
+            Color(0xAA000000),
             Color(0x44000000),
-            Color(0xB3000000),
+            Color(0xB8000000),
           ],
         ),
       ),
       child: Stack(
         children: [
-          if (isFullscreen)
-            Positioned(
-              top: 8,
-              left: 8,
-              child: IconButton(
-                tooltip: 'Exit fullscreen',
-                icon: const Icon(Icons.arrow_back, color: Colors.white),
-                onPressed: onToggleFullscreen,
-              ),
-            ),
-          if (onPickQuality != null)
-            Positioned(
-              top: 8,
-              right: 8,
-              child: TextButton.icon(
-                style: TextButton.styleFrom(
-                  foregroundColor: Colors.white,
-                  backgroundColor: const Color(0x66000000),
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  minimumSize: Size.zero,
+          // Top bar inside video (Minimize / Audio switch / Sleep / Quality)
+          Positioned(
+            top: 4,
+            left: 4,
+            right: 4,
+            child: Row(
+              children: [
+                IconButton(
+                  tooltip: isFullscreen ? 'Exit fullscreen' : 'Minimize',
+                  icon: Icon(
+                    isFullscreen
+                        ? Icons.arrow_back
+                        : Icons.keyboard_arrow_down_rounded,
+                    color: Colors.white,
+                    size: isFullscreen ? 24 : 30,
+                  ),
+                  onPressed: isFullscreen ? onToggleFullscreen : onMinimize,
                 ),
-                icon: const Icon(Icons.hd_outlined, size: 16),
-                label: Text(
-                  quality.selected == null ? 'Auto' : '${quality.selected}p',
-                  style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                const Spacer(),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: Colors.white,
+                    backgroundColor: const Color(0x66000000),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 4,
+                    ),
+                    minimumSize: Size.zero,
+                  ),
+                  icon: const Icon(Icons.headphones_rounded, size: 15),
+                  label: const Text(
+                    'Audio',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                  ),
+                  onPressed: onToggleAudioOnly,
                 ),
-                onPressed: () {
-                  onInteraction();
-                  onPickQuality?.call();
-                },
-              ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: 'Sleep timer',
+                  icon: Icon(
+                    Icons.bedtime_outlined,
+                    size: 20,
+                    color: sleepTimer.isActive ? YtColors.red : Colors.white,
+                  ),
+                  onPressed: () {
+                    onInteraction();
+                    onPickSleepTimer();
+                  },
+                ),
+                if (onPickQuality != null)
+                  IconButton(
+                    tooltip: 'Quality (${quality.selected ?? 'Auto'}p)',
+                    icon: const Icon(
+                      Icons.settings_outlined,
+                      color: Colors.white,
+                      size: 21,
+                    ),
+                    onPressed: () {
+                      onInteraction();
+                      onPickQuality?.call();
+                    },
+                  ),
+              ],
             ),
+          ),
+
+          // Center transport buttons
           Center(
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -762,7 +1728,7 @@ class _VideoOverlayControls extends StatelessWidget {
                     unawaited(handler.skipToPrevious());
                   },
                 ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 22),
                 if (busy)
                   const SizedBox(
                     width: 48,
@@ -787,7 +1753,7 @@ class _VideoOverlayControls extends StatelessWidget {
                       },
                     ),
                   ),
-                const SizedBox(width: 20),
+                const SizedBox(width: 22),
                 IconButton(
                   iconSize: 34,
                   color: Colors.white,
@@ -800,6 +1766,8 @@ class _VideoOverlayControls extends StatelessWidget {
               ],
             ),
           ),
+
+          // Bottom timestamp + quality badge + fullscreen + YouTube Red scrubber
           Positioned(
             left: 12,
             right: 4,
@@ -811,6 +1779,18 @@ class _VideoOverlayControls extends StatelessWidget {
                   children: [
                     const _VideoTimestamp(),
                     const Spacer(),
+                    if (quality.selected != null)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 4),
+                        child: Text(
+                          '${quality.selected}p',
+                          style: const TextStyle(
+                            color: Color(0xCCFFFFFF),
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
                     IconButton(
                       tooltip: isFullscreen ? 'Exit fullscreen' : 'Fullscreen',
                       icon: Icon(
@@ -1045,29 +2025,39 @@ class _MusicNowPlayingSection extends StatelessWidget {
 class _ActionPillRow extends StatelessWidget {
   const _ActionPillRow({
     required this.isLiked,
+    required this.isDownloaded,
+    required this.downloadProgress,
     required this.audioOnly,
     required this.quality,
     required this.speed,
     required this.repeatMode,
+    required this.sleepTimer,
     required this.onToggleAudioOnly,
     required this.onPickSpeed,
+    required this.onPickSleepTimer,
     required this.onCycleRepeat,
     this.onToggleLike,
+    this.onSaveToPlaylist,
+    this.onDownload,
     this.onPickQuality,
-    this.onShuffle,
   });
 
   final bool isLiked;
+  final bool isDownloaded;
+  final double? downloadProgress;
   final bool audioOnly;
   final QualityInfo quality;
   final double speed;
   final PlaybackRepeatMode repeatMode;
+  final SleepTimerStatus sleepTimer;
   final VoidCallback? onToggleLike;
+  final VoidCallback? onSaveToPlaylist;
+  final VoidCallback? onDownload;
   final VoidCallback onToggleAudioOnly;
   final VoidCallback? onPickQuality;
   final VoidCallback onPickSpeed;
+  final VoidCallback onPickSleepTimer;
   final VoidCallback onCycleRepeat;
-  final VoidCallback? onShuffle;
 
   @override
   Widget build(BuildContext context) {
@@ -1122,10 +2112,20 @@ class _ActionPillRow extends StatelessWidget {
       PlaybackRepeatMode.one => 'Repeat 1',
     };
 
+    final sleepLabel = sleepTimer.endOfTrack
+        ? 'End of track'
+        : sleepTimer.remaining != null
+            ? formatDuration(sleepTimer.remaining)
+            : 'Sleep';
+
+    final downloadLabel = downloadProgress != null
+        ? '${(downloadProgress! * 100).round()}%'
+        : (isDownloaded ? 'Saved' : 'Download');
+
     return SizedBox(
       height: 50,
       child: ListView(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         scrollDirection: Axis.horizontal,
         children: [
           pill(
@@ -1136,11 +2136,24 @@ class _ActionPillRow extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           pill(
-            icon: audioOnly
-                ? Icons.smart_display_rounded
-                : Icons.headphones_rounded,
-            label: audioOnly ? 'Watch video' : 'Audio only',
-            onTap: onToggleAudioOnly,
+            icon: Icons.playlist_add_rounded,
+            label: 'Save',
+            onTap: onSaveToPlaylist,
+          ),
+          const SizedBox(width: 8),
+          pill(
+            icon: isDownloaded
+                ? Icons.download_done_rounded
+                : Icons.download_outlined,
+            label: downloadLabel,
+            iconColor: isDownloaded ? YtColors.red : null,
+            onTap: downloadProgress != null ? null : onDownload,
+          ),
+          const SizedBox(width: 8),
+          pill(
+            icon: Icons.speed_rounded,
+            label: speed == 1.0 ? '1x' : '${speed}x',
+            onTap: onPickSpeed,
           ),
           const SizedBox(width: 8),
           pill(
@@ -1150,9 +2163,10 @@ class _ActionPillRow extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           pill(
-            icon: Icons.speed_rounded,
-            label: speed == 1.0 ? '1x' : '${speed}x',
-            onTap: onPickSpeed,
+            icon: Icons.bedtime_outlined,
+            label: sleepLabel,
+            iconColor: sleepTimer.isActive ? YtColors.red : null,
+            onTap: onPickSleepTimer,
           ),
           const SizedBox(width: 8),
           pill(
@@ -1163,14 +2177,14 @@ class _ActionPillRow extends StatelessWidget {
             iconColor: repeatMode == PlaybackRepeatMode.off ? null : YtColors.red,
             onTap: onCycleRepeat,
           ),
-          if (onShuffle != null) ...[
-            const SizedBox(width: 8),
-            pill(
-              icon: Icons.shuffle_rounded,
-              label: 'Shuffle',
-              onTap: onShuffle,
-            ),
-          ],
+          const SizedBox(width: 8),
+          pill(
+            icon: audioOnly
+                ? Icons.smart_display_rounded
+                : Icons.headphones_rounded,
+            label: audioOnly ? 'Video' : 'Audio',
+            onTap: onToggleAudioOnly,
+          ),
         ],
       ),
     );

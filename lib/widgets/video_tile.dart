@@ -13,6 +13,8 @@ class VideoTile extends StatelessWidget {
     this.onPlayNext,
     this.onAddToQueue,
     this.onPlayAudio,
+    this.onSaveToPlaylist,
+    this.onDownload,
     this.onToggleLike,
     this.isLiked = false,
     this.compact = false,
@@ -24,6 +26,8 @@ class VideoTile extends StatelessWidget {
   final VoidCallback? onPlayNext;
   final VoidCallback? onAddToQueue;
   final VoidCallback? onPlayAudio;
+  final VoidCallback? onSaveToPlaylist;
+  final VoidCallback? onDownload;
   final VoidCallback? onToggleLike;
   final bool isLiked;
   final bool compact;
@@ -41,6 +45,8 @@ class VideoTile extends StatelessWidget {
     final hasMenu = onPlayNext != null ||
         onAddToQueue != null ||
         onPlayAudio != null ||
+        onSaveToPlaylist != null ||
+        onDownload != null ||
         onToggleLike != null;
 
     return InkWell(
@@ -148,11 +154,25 @@ class VideoTile extends StatelessWidget {
                       onPlayNext?.call();
                     case _VideoAction.addToQueue:
                       onAddToQueue?.call();
+                    case _VideoAction.saveToPlaylist:
+                      onSaveToPlaylist?.call();
+                    case _VideoAction.download:
+                      onDownload?.call();
                     case _VideoAction.toggleLike:
                       onToggleLike?.call();
                   }
                 },
                 itemBuilder: (context) => <PopupMenuEntry<_VideoAction>>[
+                  if (onSaveToPlaylist != null)
+                    const PopupMenuItem<_VideoAction>(
+                      value: _VideoAction.saveToPlaylist,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.playlist_add_rounded),
+                        title: Text('Save to playlist'),
+                      ),
+                    ),
                   if (onPlayAudio != null)
                     const PopupMenuItem<_VideoAction>(
                       value: _VideoAction.playAudio,
@@ -183,6 +203,16 @@ class VideoTile extends StatelessWidget {
                         title: Text('Add to queue'),
                       ),
                     ),
+                  if (onDownload != null)
+                    const PopupMenuItem<_VideoAction>(
+                      value: _VideoAction.download,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.download_outlined),
+                        title: Text('Download offline'),
+                      ),
+                    ),
                   if (onToggleLike != null)
                     PopupMenuItem<_VideoAction>(
                       value: _VideoAction.toggleLike,
@@ -206,4 +236,4 @@ class VideoTile extends StatelessWidget {
   }
 }
 
-enum _VideoAction { playAudio, playNext, addToQueue, toggleLike }
+enum _VideoAction { playAudio, playNext, addToQueue, saveToPlaylist, download, toggleLike }

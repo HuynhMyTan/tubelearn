@@ -2,9 +2,14 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../data/download_service.dart';
+import '../data/models/download_item.dart';
+import '../data/models/playlist_model.dart';
 import '../data/models/stream_models.dart';
+import '../data/models/video_details.dart';
 import '../data/models/video_item.dart';
 import '../data/prefs_repository.dart';
+import '../data/sponsorblock_service.dart';
 import '../data/youtube_service.dart';
 import '../player/tube_audio_handler.dart';
 import 'constants.dart';
@@ -17,6 +22,14 @@ final prefsProvider = Provider<PrefsRepository>(
 
 final youtubeServiceProvider = Provider<YoutubeService>(
   (ref) => throw UnimplementedError('youtubeServiceProvider must be overridden in main()'),
+);
+
+final sponsorBlockProvider = Provider<SponsorBlockService>(
+  (ref) => throw UnimplementedError('sponsorBlockProvider must be overridden in main()'),
+);
+
+final downloadServiceProvider = Provider<DownloadService>(
+  (ref) => throw UnimplementedError('downloadServiceProvider must be overridden in main()'),
 );
 
 final audioHandlerProvider = Provider<TubeAudioHandler>(
@@ -40,6 +53,19 @@ class ThemeModeNotifier extends Notifier<ThemeMode> {
 final themeModeProvider =
     NotifierProvider<ThemeModeNotifier, ThemeMode>(ThemeModeNotifier.new);
 
+class SponsorBlockToggleNotifier extends Notifier<bool> {
+  @override
+  bool build() => ref.read(prefsProvider).sponsorBlockEnabled;
+
+  Future<void> setEnabled(bool enabled) async {
+    await ref.read(prefsProvider).setSponsorBlockEnabled(enabled);
+    state = enabled;
+  }
+}
+
+final sponsorBlockEnabledProvider =
+    NotifierProvider<SponsorBlockToggleNotifier, bool>(SponsorBlockToggleNotifier.new);
+
 class PreferredQualityNotifier extends Notifier<int?> {
   @override
   int? build() => ref.read(prefsProvider).preferredQuality;
@@ -53,7 +79,49 @@ class PreferredQualityNotifier extends Notifier<int?> {
 final preferredQualityProvider =
     NotifierProvider<PreferredQualityNotifier, int?>(PreferredQualityNotifier.new);
 
-// --- Favorites & Watch History ----------------------------------------------
+// --- Playlists, Favorites, History & Downloads ------------------------------
+
+class PlaylistsNotifier extends Notifier<List<UserPlaylist>> {
+  @override
+  List<UserPlaylist> build() => ref.read(prefsProvider).playlists;
+
+  Future<void> create(String name, {VideoItem? initialVideo}) async {
+    state = await ref
+        .read(prefsProvider)
+        .createPlaylist(name, initialVideo: initialVideo);
+  }
+
+  Future<void> rename(String id, String newName) async {
+    state = await ref.read(prefsProvider).renamePlaylist(id, newName);
+  }
+
+  Future<void> delete(String id) async {
+    state = await ref.read(prefsProvider).deletePlaylist(id);
+  }
+
+  Future<bool> toggleVideo(String playlistId, VideoItem video) async {
+    final updated =
+        await ref.read(prefsProvider).toggleVideoInPlaylist(playlistId, video);
+    state = updated;
+    final target = updated.where((p) => p.id == playlistId).firstOrNull;
+    return target?.containsVideo(video.id) ?? false;
+  }
+
+  Future<void> removeVideo(String playlistId, String videoId) async {
+    state = await ref
+        .read(prefsProvider)
+        .removeVideoFromPlaylist(playlistId, videoId);
+  }
+
+  Future<void> reorder(String playlistId, int oldIndex, int newIndex) async {
+    state = await ref
+        .read(prefsProvider)
+        .reorderPlaylist(playlistId, oldIndex, newIndex);
+  }
+}
+
+final playlistsProvider =
+    NotifierProvider<PlaylistsNotifier, List<UserPlaylist>>(PlaylistsNotifier.new);
 
 class LikedVideosNotifier extends Notifier<List<VideoItem>> {
   @override
@@ -74,6 +142,19 @@ final historyProvider = StreamProvider<List<VideoItem>>((ref) async* {
   final handler = ref.watch(audioHandlerProvider);
   yield prefs.watchHistory;
   yield* handler.historyStream;
+});
+
+final downloadsProvider = StreamProvider<List<DownloadItem>>((ref) async* {
+  final prefs = ref.watch(prefsProvider);
+  final service = ref.watch(downloadServiceProvider);
+  yield prefs.downloads;
+  yield* service.downloadsStream;
+});
+
+final downloadProgressProvider = StreamProvider<Map<String, double>>((ref) async* {
+  final service = ref.watch(downloadServiceProvider);
+  yield service.progress;
+  yield* service.progressStream;
 });
 
 // --- Player streams ---------------------------------------------------------
@@ -120,10 +201,29 @@ final repeatModeProvider = StreamProvider<PlaybackRepeatMode>((ref) async* {
   yield* handler.repeatModeStream;
 });
 
+final activePlaylistProvider = StreamProvider<String?>((ref) async* {
+  final handler = ref.watch(audioHandlerProvider);
+  yield handler.activePlaylistName;
+  yield* handler.activePlaylistStream;
+});
+
+final sleepTimerProvider = StreamProvider<SleepTimerStatus>((ref) async* {
+  final handler = ref.watch(audioHandlerProvider);
+  yield handler.sleepTimer;
+  yield* handler.sleepTimerStream;
+});
+
 final speedProvider = StreamProvider.autoDispose<double>((ref) async* {
   final player = ref.watch(audioHandlerProvider).player;
   yield player.state.rate;
   yield* player.stream.rate;
+});
+
+// --- Watch details (description, comments, related videos) ------------------
+
+final videoDetailsProvider =
+    FutureProvider.autoDispose.family<VideoDetails, String>((ref, videoId) {
+  return ref.watch(youtubeServiceProvider).loadVideoDetails(videoId);
 });
 
 // --- Home & Music feeds -----------------------------------------------------

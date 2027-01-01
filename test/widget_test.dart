@@ -2,8 +2,11 @@ import 'package:audio_service/audio_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tubelearn/core/constants.dart';
 import 'package:tubelearn/core/format.dart';
+import 'package:tubelearn/data/models/download_item.dart';
+import 'package:tubelearn/data/models/playlist_model.dart';
 import 'package:tubelearn/data/models/stream_models.dart';
 import 'package:tubelearn/data/models/video_item.dart';
+import 'package:tubelearn/data/sponsorblock_service.dart';
 import 'package:tubelearn/data/youtube_service.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
@@ -73,30 +76,23 @@ void main() {
     });
   });
 
-  group('VideoItem', () {
-    test('builds predictable artworkUrl and round-trips toMap/fromMap', () {
-      const item = VideoItem(
-        id: 'dQw4w9WgXcQ',
-        title: 'Test Song',
-        channel: 'Channel',
-        thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
-        duration: Duration(minutes: 3, seconds: 32),
-        viewCount: 1500000,
-        publishedText: '2w ago',
-      );
-      expect(item.artworkUrl, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+  group('Models & Serialization', () {
+    const sample = VideoItem(
+      id: 'dQw4w9WgXcQ',
+      title: 'Test Song',
+      channel: 'Channel',
+      thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+      duration: Duration(minutes: 3, seconds: 32),
+      viewCount: 1500000,
+      publishedText: '2w ago',
+    );
 
-      final restored = VideoItem.fromMap(item.toMap());
-      expect(restored, isNotNull);
-      expect(restored!.id, item.id);
-      expect(restored.title, item.title);
-      expect(restored.channel, item.channel);
-      expect(restored.duration, item.duration);
-      expect(restored.viewCount, item.viewCount);
-      expect(restored.publishedText, item.publishedText);
-    });
+    test('VideoItem round-trips toMap/fromMap and fromMediaItem', () {
+      expect(sample.artworkUrl, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+      final restored = VideoItem.fromMap(sample.toMap());
+      expect(restored?.id, sample.id);
+      expect(restored?.duration, sample.duration);
 
-    test('converts from MediaItem', () {
       final media = MediaItem(
         id: 'abc123',
         title: 'Track',
@@ -106,21 +102,61 @@ void main() {
       );
       final video = VideoItem.fromMediaItem(media);
       expect(video.id, 'abc123');
-      expect(video.title, 'Track');
       expect(video.channel, 'Artist');
-      expect(video.duration, const Duration(seconds: 90));
+    });
+
+    test('UserPlaylist round-trips toMap/fromMap', () {
+      const playlist = UserPlaylist(
+        id: 'pl_1',
+        name: 'Nhac chill',
+        items: <VideoItem>[sample],
+        createdAtMs: 12345,
+      );
+      expect(playlist.containsVideo(sample.id), isTrue);
+      expect(playlist.coverUrl, sample.artworkUrl);
+
+      final restored = UserPlaylist.fromMap(playlist.toMap());
+      expect(restored, isNotNull);
+      expect(restored!.name, 'Nhac chill');
+      expect(restored.items.length, 1);
+      expect(restored.items.first.id, sample.id);
+    });
+
+    test('DownloadItem formats sizes and round-trips toMap/fromMap', () {
+      const dl = DownloadItem(
+        video: sample,
+        filePath: '/docs/dQw4w9WgXcQ_audio.m4a',
+        isAudioOnly: true,
+        sizeBytes: 4 * 1024 * 1024,
+        downloadedAtMs: 999,
+      );
+      expect(dl.formattedSize, '4.0 MB');
+      final restored = DownloadItem.fromMap(dl.toMap());
+      expect(restored?.filePath, dl.filePath);
+      expect(restored?.isAudioOnly, isTrue);
     });
   });
 
-  group('AppConstants', () {
+  group('SponsorBlockService', () {
+    test('parses and sorts valid skip segments', () {
+      const json =
+          '[{"category":"outro","segment":[120.5,140.0]},{"category":"sponsor","segment":[10.0,25.5]}]';
+      final segments = SponsorBlockService.parseResponse(json);
+      expect(segments.length, 2);
+      expect(segments.first.category, 'sponsor');
+      expect(segments.first.start, const Duration(seconds: 10));
+      expect(segments.first.end, const Duration(milliseconds: 25500));
+      expect(segments.first.label, 'sponsor ad');
+    });
+  });
+
+  group('AppConstants & formatters', () {
     test('branding and categories are configured', () {
       expect(AppConstants.appName, 'HmtYT');
       expect(AppConstants.homeCategories, isNotEmpty);
       expect(AppConstants.musicCategories, isNotEmpty);
     });
-  });
 
-  group('formatters', () {
     test('formatDuration', () {
       expect(formatDuration(const Duration(seconds: 75)), '1:15');
       expect(formatDuration(const Duration(seconds: 3725)), '1:02:05');

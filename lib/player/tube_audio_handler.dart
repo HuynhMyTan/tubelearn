@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
@@ -16,16 +17,33 @@ import '../core/constants.dart';
 import '../data/models/stream_models.dart';
 import '../data/models/video_item.dart';
 import '../data/prefs_repository.dart';
+import '../data/sponsorblock_service.dart';
 import '../data/youtube_service.dart';
 
 enum PlaybackRepeatMode { off, all, one }
+
+/// Active sleep-timer status broadcast to the UI.
+class SleepTimerStatus {
+  const SleepTimerStatus({this.remaining, this.endOfTrack = false});
+
+  final Duration? remaining;
+  final bool endOfTrack;
+
+  bool get isActive => endOfTrack || (remaining != null && remaining! > Duration.zero);
+
+  static const SleepTimerStatus off = SleepTimerStatus();
+}
 
 /// Single owner of the media_kit [Player].
 ///
 /// UI, notification, lock screen and headset buttons all talk to this handler,
 /// so there is exactly one audio engine and one audio session.
 class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
-  TubeAudioHandler({required this.youtube, required this.prefs}) {
+  TubeAudioHandler({
+    required this.youtube,
+    required this.prefs,
+    required this.sponsorBlock,
+  }) {
     player = Player(configuration: const PlayerConfiguration(title: AppConstants.appName));
     videoController = VideoController(player);
     _listenToPlayer();
@@ -35,6 +53,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   final YoutubeService youtube;
   final PrefsRepository prefs;
+  final SponsorBlockService sponsorBlock;
 
   late final Player player;
   late final VideoController videoController;
@@ -47,13 +66,25 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       StreamController<PlaybackRepeatMode>.broadcast();
   final StreamController<List<VideoItem>> _historyController =
       StreamController<List<VideoItem>>.broadcast();
+  final StreamController<String?> _playlistNameController =
+      StreamController<String?>.broadcast();
+  final StreamController<SleepTimerStatus> _sleepTimerController =
+      StreamController<SleepTimerStatus>.broadcast();
+  final StreamController<String> _noticeController =
+      StreamController<String>.broadcast();
   final Random _random = Random();
 
   AudioSession? _session;
   ResolvedStreams? _resolved;
   QualityInfo _quality = QualityInfo.empty;
   PlaybackRepeatMode _repeatMode = PlaybackRepeatMode.off;
+  SleepTimerStatus _sleepTimerStatus = SleepTimerStatus.off;
+  Timer? _sleepTickTimer;
 
+  List<SponsorSegment> _segments = const <SponsorSegment>[];
+  final Set<int> _skippedSegmentIndexes = <int>{};
+
+  String? _activePlaylistName;
   int _index = -1;
   int _loadToken = 0;
   bool _loading = false;
@@ -77,20 +108,36 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   PlaybackRepeatMode get repeatMode => _repeatMode;
   Stream<PlaybackRepeatMode> get repeatModeStream => _repeatController.stream;
 
+  String? get activePlaylistName => _activePlaylistName;
+  Stream<String?> get activePlaylistStream => _playlistNameController.stream;
+
+  SleepTimerStatus get sleepTimer => _sleepTimerStatus;
+  Stream<SleepTimerStatus> get sleepTimerStream => _sleepTimerController.stream;
+
+  /// One-off playback notices (e.g., SponsorBlock ad skipped, sleep timer fired).
+  Stream<String> get noticeStream => _noticeController.stream;
+
   Stream<List<VideoItem>> get historyStream => _historyController.stream;
 
+  double get volume => player.state.volume;
+
+  Future<void> setVolume(double volume) => player.setVolume(volume.clamp(0.0, 100.0));
+
   /// Replaces the queue with [videos] and starts playing [index].
-  /// Optionally shuffles the list or enters Audio (Music) mode immediately.
+  /// When [playlistName] is set, the player enters strict playlist mode and
+  /// plays ONLY the items inside that playlist.
   Future<void> playVideos(
     List<VideoItem> videos,
     int index, {
     bool shuffle = false,
     bool? audioOnly,
+    String? playlistName,
   }) async {
     if (videos.isEmpty || index < 0 || index >= videos.length) return;
     if (audioOnly != null) {
       await setAudioOnly(audioOnly);
     }
+    _setActivePlaylistName(playlistName);
     final ordered = List<VideoItem>.of(videos);
     var startIndex = index;
     if (shuffle && ordered.length > 1) {
@@ -134,12 +181,45 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _broadcast();
   }
 
+  /// Configures or cancels the sleep timer.
+  void setSleepTimer(Duration? duration, {bool endOfTrack = false}) {
+    _sleepTickTimer?.cancel();
+    _sleepTickTimer = null;
+
+    if (endOfTrack) {
+      _publishSleepTimer(const SleepTimerStatus(endOfTrack: true));
+      return;
+    }
+    if (duration == null || duration <= Duration.zero) {
+      _publishSleepTimer(SleepTimerStatus.off);
+      return;
+    }
+
+    var remaining = duration;
+    _publishSleepTimer(SleepTimerStatus(remaining: remaining));
+    _sleepTickTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      remaining -= const Duration(seconds: 1);
+      if (remaining <= Duration.zero) {
+        timer.cancel();
+        _sleepTickTimer = null;
+        _publishSleepTimer(SleepTimerStatus.off);
+        unawaited(pause());
+        _emitNotice('Sleep timer finished — playback paused');
+      } else {
+        _publishSleepTimer(SleepTimerStatus(remaining: remaining));
+      }
+    });
+  }
+
+  void cancelSleepTimer() => setSleepTimer(null);
+
   /// Inserts [video] right after the currently playing item, or plays it
   /// immediately if nothing is active.
   Future<void> playNext(VideoItem video) async {
     final item = _toMediaItem(video);
     final current = List<MediaItem>.of(queue.value);
     if (_stopped || current.isEmpty || _index < 0) {
+      _setActivePlaylistName(null);
       queue.add(<MediaItem>[item]);
       await _playIndex(0);
       return;
@@ -156,6 +236,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     final item = _toMediaItem(video);
     final current = List<MediaItem>.of(queue.value);
     if (_stopped || current.isEmpty || _index < 0) {
+      _setActivePlaylistName(null);
       queue.add(<MediaItem>[item]);
       await _playIndex(0);
       return;
@@ -232,7 +313,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   @override
   Future<void> play() async {
     if (queue.value.isEmpty) return;
-    if (_error != null || _resolved == null) {
+    if (_error != null) {
       await _playIndex(_index < 0 ? 0 : _index);
       return;
     }
@@ -343,6 +424,10 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _error = null;
     _stopped = true;
     _resolved = null;
+    _segments = const <SponsorSegment>[];
+    _skippedSegmentIndexes.clear();
+    cancelSleepTimer();
+    _setActivePlaylistName(null);
     _publishQuality(QualityInfo.empty);
     mediaItem.add(null);
     queue.add(const <MediaItem>[]);
@@ -371,12 +456,32 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _stopped = false;
     _error = null;
     _resolved = null;
+    _segments = const <SponsorSegment>[];
+    _skippedSegmentIndexes.clear();
     _publishQuality(QualityInfo.empty);
     mediaItem.add(currentItem);
     _broadcast();
     unawaited(_recordHistory(currentItem));
+    unawaited(_loadSponsorSegments(currentItem.id, token));
 
     try {
+      // Prefer local offline download when available on disk.
+      final offline = prefs.findDownload(currentItem.id);
+      if (offline != null && File(offline.filePath).existsSync()) {
+        await player.open(Media(offline.filePath), play: false);
+        if (token != _loadToken) return;
+        await _syncVideoTrack();
+        if (token != _loadToken) return;
+        _loading = false;
+        if (_error == null && _wantPlay && await _activateSession()) {
+          await player.play();
+        } else {
+          _wantPlay = false;
+        }
+        if (token == _loadToken) _broadcast();
+        return;
+      }
+
       final resolved = await youtube.resolveStreams(currentItem.id);
       if (token != _loadToken) return;
       _resolved = resolved;
@@ -402,6 +507,13 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       _loading = false;
       _broadcast();
     }
+  }
+
+  Future<void> _loadSponsorSegments(String videoId, int token) async {
+    if (!prefs.sponsorBlockEnabled) return;
+    final segments = await sponsorBlock.fetchSegments(videoId);
+    if (token != _loadToken || _stopped) return;
+    _segments = segments;
   }
 
   Future<void> _recordHistory(MediaItem item) async {
@@ -475,7 +587,16 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   void _onCompleted(bool completed) {
     if (!completed || _loading || _stopped) return;
+    if (_sleepTimerStatus.endOfTrack) {
+      _publishSleepTimer(SleepTimerStatus.off);
+      _ended = true;
+      _wantPlay = false;
+      _broadcast();
+      _emitNotice('Sleep timer finished — paused after track');
+      return;
+    }
     if (_repeatMode == PlaybackRepeatMode.one) {
+      _skippedSegmentIndexes.clear();
       unawaited(
         seek(Duration.zero).then((_) {
           if (!_stopped) return player.play();
@@ -506,7 +627,21 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _broadcast();
   }
 
-  void _onPosition(Duration _) {
+  void _onPosition(Duration position) {
+    // Auto-skip SponsorBlock ad/promo segments when enabled.
+    if (!_loading && !_stopped && prefs.sponsorBlockEnabled && _segments.isNotEmpty) {
+      for (var i = 0; i < _segments.length; i++) {
+        if (_skippedSegmentIndexes.contains(i)) continue;
+        final seg = _segments[i];
+        if (position >= seg.start && position < seg.end - const Duration(milliseconds: 500)) {
+          _skippedSegmentIndexes.add(i);
+          unawaited(player.seek(seg.end));
+          _emitNotice('Blocked ${seg.label}');
+          break;
+        }
+      }
+    }
+
     // The system extrapolates position while playing; refresh now and then.
     if (DateTime.now().difference(_lastBroadcast) > const Duration(seconds: 5)) {
       _broadcast();
@@ -566,6 +701,20 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   void _publishQuality(QualityInfo info) {
     _quality = info;
     if (!_qualityController.isClosed) _qualityController.add(info);
+  }
+
+  void _setActivePlaylistName(String? name) {
+    _activePlaylistName = name;
+    if (!_playlistNameController.isClosed) _playlistNameController.add(name);
+  }
+
+  void _publishSleepTimer(SleepTimerStatus status) {
+    _sleepTimerStatus = status;
+    if (!_sleepTimerController.isClosed) _sleepTimerController.add(status);
+  }
+
+  void _emitNotice(String message) {
+    if (!_noticeController.isClosed) _noticeController.add(message);
   }
 
   MediaItem _toMediaItem(VideoItem v) {

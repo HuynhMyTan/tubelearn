@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../core/constants.dart';
 import '../core/theme.dart';
 
-/// Authentic YouTube-style red play-pill badge + bold "HmtYT" wordmark.
+/// Custom HmtYT brand badge (monogram H + red play triangle) + bold wordmark.
 class HmtLogo extends StatelessWidget {
   const HmtLogo({super.key, this.subtitle});
 
@@ -15,21 +15,30 @@ class HmtLogo extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Container(
-          width: 30,
-          height: 21,
-          decoration: BoxDecoration(
-            color: YtColors.red,
-            borderRadius: BorderRadius.circular(6),
-          ),
-          alignment: Alignment.center,
-          child: const Icon(
-            Icons.play_arrow_rounded,
-            color: Colors.white,
-            size: 18,
+        ClipRRect(
+          borderRadius: BorderRadius.circular(7),
+          child: Image.asset(
+            'assets/icon/hmtyt_icon.png',
+            width: 28,
+            height: 28,
+            fit: BoxFit.cover,
+            errorBuilder: (context, error, stackTrace) => Container(
+              width: 28,
+              height: 28,
+              color: const Color(0xFF161616),
+              alignment: Alignment.center,
+              child: const Text(
+                'H',
+                style: TextStyle(
+                  color: YtColors.red,
+                  fontWeight: FontWeight.w900,
+                  fontSize: 18,
+                ),
+              ),
+            ),
           ),
         ),
-        const SizedBox(width: 7),
+        const SizedBox(width: 8),
         Text(
           AppConstants.appName,
           style: TextStyle(

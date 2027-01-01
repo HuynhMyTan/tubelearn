@@ -2,6 +2,7 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
 import '../core/constants.dart';
 import 'models/stream_models.dart';
+import 'models/video_details.dart';
 import 'models/video_item.dart';
 
 /// One page of results plus the means to fetch the next one.
@@ -87,6 +88,75 @@ class YoutubeService {
             publishedText: v.uploadDateRaw,
           ),
     ];
+  }
+
+  // --------------------------------------------------- details & comments --
+
+  /// Fetches full video metadata, related videos (with search fallback), and
+  /// top comments for the YouTube-style Watch screen.
+  Future<VideoDetails> loadVideoDetails(String videoId) async {
+    final video = await _yt.videos.get(videoId);
+    final item = VideoItem(
+      id: video.id.value,
+      title: video.title,
+      channel: video.author,
+      thumbnailUrl: video.thumbnails.mediumResUrl,
+      duration: video.duration,
+      viewCount: video.engagement.viewCount,
+      publishedText: video.uploadDateRaw,
+    );
+
+    List<VideoItem> related = const <VideoItem>[];
+    try {
+      final rel = await _yt.videos.getRelatedVideos(video);
+      if (rel != null && rel.isNotEmpty) {
+        related = mapVideos(rel).where((v) => v.id != videoId).toList();
+      }
+    } catch (_) {
+      // Fallback below.
+    }
+
+    if (related.isEmpty) {
+      try {
+        final fallbackQuery =
+            video.author.isNotEmpty ? '${video.author} ${video.title}' : video.title;
+        final page = await search(fallbackQuery);
+        related = page.items.where((v) => v.id != videoId).take(15).toList();
+      } catch (_) {
+        // Non-fatal.
+      }
+    }
+
+    final comments = <VideoComment>[];
+    var totalComments = 0;
+    try {
+      final list = await _yt.videos.comments.getComments(video);
+      if (list != null) {
+        totalComments = list.totalLength;
+        for (final c in list.take(30)) {
+          comments.add(
+            VideoComment(
+              author: c.author,
+              text: c.text,
+              publishedTime: c.publishedTime,
+              likeCount: c.likeCount,
+              isHearted: c.isHearted,
+            ),
+          );
+        }
+      }
+    } catch (_) {
+      // Comments may be disabled or unavailable.
+    }
+
+    return VideoDetails(
+      video: item,
+      description: video.description,
+      likeCount: video.engagement.likeCount,
+      related: related,
+      comments: comments,
+      totalComments: totalComments > 0 ? totalComments : comments.length,
+    );
   }
 
   // --------------------------------------------------------------- streams --

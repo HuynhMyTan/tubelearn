@@ -7,6 +7,7 @@ import '../../core/constants.dart';
 import '../../core/providers.dart';
 import '../../widgets/error_view.dart';
 import '../../widgets/hmt_logo.dart';
+import '../../widgets/save_to_playlist_sheet.dart';
 import '../../widgets/video_card.dart';
 import '../player/open_player.dart';
 import '../search/search_screen.dart';
@@ -115,6 +116,9 @@ class HomeScreen extends ConsumerWidget {
                       ),
                       onPlayNext: () => playNextVideo(context, ref, video),
                       onAddToQueue: () => enqueueVideo(context, ref, video),
+                      onSaveToPlaylist: () =>
+                          showSaveToPlaylistSheet(context, ref, video),
+                      onDownload: () => showDownloadSheet(context, ref, video),
                       onToggleLike: () =>
                           unawaited(toggleLikeVideo(context, ref, video)),
                     );
