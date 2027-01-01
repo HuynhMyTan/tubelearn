@@ -21,7 +21,7 @@
         android:required="false" />
 
     <application
-        android:label="TubeLearn"
+        android:label="HmtYT"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:usesCleartextTraffic="false">

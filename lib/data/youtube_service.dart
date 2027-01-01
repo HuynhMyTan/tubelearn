@@ -56,9 +56,13 @@ class YoutubeService {
 
   /// Home feed. There is no trending endpoint in `youtube_explode_dart`, so we
   /// run popular queries and fall through to the next one on error / empty result.
-  Future<VideoPage> loadHomeFeed() async {
+  Future<VideoPage> loadHomeFeed() => loadCategoryFeed(AppConstants.feedQueries);
+
+  /// Loads a category or music feed by trying [queries] in order until one
+  /// returns non-empty results.
+  Future<VideoPage> loadCategoryFeed(List<String> queries) async {
     Object? lastError;
-    for (final query in AppConstants.feedQueries) {
+    for (final query in queries) {
       try {
         final page = await search(query);
         if (page.items.isNotEmpty) return page;
@@ -66,7 +70,7 @@ class YoutubeService {
         lastError = e;
       }
     }
-    throw lastError ?? StateError('The home feed returned no videos.');
+    throw lastError ?? StateError('The feed returned no videos.');
   }
 
   static List<VideoItem> mapVideos(Iterable<yt.Video> videos) {

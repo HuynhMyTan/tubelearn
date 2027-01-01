@@ -1,14 +1,18 @@
 import 'package:audio_service/audio_service.dart';
 import 'package:cached_network_image/cached_network_image.dart';
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/providers.dart';
+import '../../core/theme.dart';
 import 'open_player.dart';
 
-/// Compact "now playing" bar shown at the bottom of list screens.
+/// Compact YouTube-style "now playing" bar docked at the bottom of screens
+/// with a live 2px YouTube Red progress bar along its top edge.
 class MiniPlayer extends ConsumerWidget {
-  const MiniPlayer({super.key});
+  const MiniPlayer({super.key, this.includeBottomSafeArea = true});
+
+  final bool includeBottomSafeArea;
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -17,34 +21,59 @@ class MiniPlayer extends ConsumerWidget {
 
     final handler = ref.read(audioHandlerProvider);
     final state = ref.watch(playbackStateProvider).value;
+    final audioOnly = ref.watch(audioOnlyProvider).value ?? false;
     final playing = state?.playing ?? false;
     final busy = state?.processingState == AudioProcessingState.loading ||
         state?.processingState == AudioProcessingState.buffering;
     final theme = Theme.of(context);
 
-    return Material(
-      color: theme.colorScheme.surfaceContainerHigh,
-      child: SafeArea(
-        top: false,
-        child: InkWell(
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const _MiniProgressBar(),
+        InkWell(
           onTap: () => openPlayer(context),
           child: SizedBox(
-            height: 64,
+            height: 60,
             child: Row(
               children: [
                 SizedBox(
-                  width: 112,
-                  height: 64,
-                  child: item.artUri == null
-                      ? const ColoredBox(color: Colors.black12)
-                      : CachedNetworkImage(
+                  width: 106,
+                  height: 60,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      if (item.artUri == null)
+                        ColoredBox(color: theme.colorScheme.surfaceContainerHighest)
+                      else
+                        CachedNetworkImage(
                           imageUrl: item.artUri.toString(),
                           fit: BoxFit.cover,
-                          errorWidget: (context, url, error) =>
-                              const ColoredBox(color: Colors.black12),
+                          errorWidget: (context, url, error) => ColoredBox(
+                            color: theme.colorScheme.surfaceContainerHighest,
+                          ),
                         ),
+                      if (audioOnly)
+                        Positioned(
+                          left: 6,
+                          bottom: 6,
+                          child: Container(
+                            padding: const EdgeInsets.all(3),
+                            decoration: BoxDecoration(
+                              color: const Color(0xCC000000),
+                              borderRadius: BorderRadius.circular(4),
+                            ),
+                            child: const Icon(
+                              Icons.headphones_rounded,
+                              color: Colors.white,
+                              size: 13,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 12),
+                const SizedBox(width: 10),
                 Expanded(
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
@@ -54,13 +83,18 @@ class MiniPlayer extends ConsumerWidget {
                         item.title,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
+                      const SizedBox(height: 1),
                       Text(
                         item.artist ?? '',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: theme.textTheme.bodySmall,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                       ),
                     ],
                   ),
@@ -69,25 +103,55 @@ class MiniPlayer extends ConsumerWidget {
                   const Padding(
                     padding: EdgeInsets.symmetric(horizontal: 14),
                     child: SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: YtColors.red,
+                      ),
                     ),
                   )
                 else
                   IconButton(
-                    icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+                    icon: Icon(
+                      playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                      size: 28,
+                    ),
                     onPressed: playing ? handler.pause : handler.play,
                   ),
                 IconButton(
-                  icon: const Icon(Icons.close),
+                  icon: const Icon(Icons.close, size: 22),
                   onPressed: handler.stop,
                 ),
               ],
             ),
           ),
         ),
-      ),
+      ],
+    );
+
+    return Material(
+      color: theme.colorScheme.surfaceContainerHigh,
+      child: includeBottomSafeArea ? SafeArea(top: false, child: content) : content,
+    );
+  }
+}
+
+class _MiniProgressBar extends ConsumerWidget {
+  const _MiniProgressBar();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final pos = ref.watch(positionProvider).value ?? Duration.zero;
+    final dur = ref.watch(durationProvider).value ?? Duration.zero;
+    final progress = dur.inMilliseconds > 0
+        ? (pos.inMilliseconds / dur.inMilliseconds).clamp(0.0, 1.0)
+        : 0.0;
+    return LinearProgressIndicator(
+      value: progress,
+      minHeight: 2.5,
+      backgroundColor: Theme.of(context).dividerColor,
+      valueColor: const AlwaysStoppedAnimation<Color>(YtColors.red),
     );
   }
 }

@@ -4,7 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../core/format.dart';
 import '../data/models/video_item.dart';
 
-/// Horizontal list row: thumbnail with duration badge + title / channel / views.
+/// Compact horizontal list row used for Music tracks, Library lists, and Search.
 class VideoTile extends StatelessWidget {
   const VideoTile({
     super.key,
@@ -12,6 +12,10 @@ class VideoTile extends StatelessWidget {
     required this.onTap,
     this.onPlayNext,
     this.onAddToQueue,
+    this.onPlayAudio,
+    this.onToggleLike,
+    this.isLiked = false,
+    this.compact = false,
     this.selected = false,
   });
 
@@ -19,6 +23,10 @@ class VideoTile extends StatelessWidget {
   final VoidCallback onTap;
   final VoidCallback? onPlayNext;
   final VoidCallback? onAddToQueue;
+  final VoidCallback? onPlayAudio;
+  final VoidCallback? onToggleLike;
+  final bool isLiked;
+  final bool compact;
   final bool selected;
 
   @override
@@ -30,16 +38,21 @@ class VideoTile extends StatelessWidget {
         video.publishedText!,
     ].join(' • ');
 
+    final hasMenu = onPlayNext != null ||
+        onAddToQueue != null ||
+        onPlayAudio != null ||
+        onToggleLike != null;
+
     return InkWell(
       onTap: onTap,
       child: Container(
-        color: selected ? theme.colorScheme.primaryContainer.withAlpha(80) : null,
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        color: selected ? theme.colorScheme.surfaceContainerHighest : null,
+        padding: EdgeInsets.fromLTRB(12, compact ? 6 : 8, 2, compact ? 6 : 8),
         child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
             SizedBox(
-              width: 168,
+              width: compact ? 116 : 156,
               child: AspectRatio(
                 aspectRatio: 16 / 9,
                 child: Stack(
@@ -50,9 +63,13 @@ class VideoTile extends StatelessWidget {
                       child: CachedNetworkImage(
                         imageUrl: video.thumbnailUrl,
                         fit: BoxFit.cover,
-                        placeholder: (context, url) => const ColoredBox(color: Colors.black12),
-                        errorWidget: (context, url, error) =>
-                            const ColoredBox(color: Colors.black12, child: Icon(Icons.broken_image)),
+                        placeholder: (context, url) => ColoredBox(
+                          color: theme.colorScheme.surfaceContainerHigh,
+                        ),
+                        errorWidget: (context, url, error) => ColoredBox(
+                          color: theme.colorScheme.surfaceContainerHigh,
+                          child: const Icon(Icons.broken_image_outlined),
+                        ),
                       ),
                     ),
                     if (video.duration != null)
@@ -88,39 +105,64 @@ class VideoTile extends StatelessWidget {
                     video.title,
                     maxLines: 2,
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodyMedium?.copyWith(fontWeight: FontWeight.w600),
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      fontWeight: FontWeight.w600,
+                      height: 1.25,
+                    ),
                   ),
-                  const SizedBox(height: 4),
+                  const SizedBox(height: 3),
                   Text(
                     video.channel,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: theme.textTheme.bodySmall,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
                   ),
                   if (meta.isNotEmpty)
                     Text(
                       meta,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodySmall,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: theme.colorScheme.onSurfaceVariant,
+                      ),
                     ),
                 ],
               ),
             ),
-            if (onPlayNext != null || onAddToQueue != null)
+            if (hasMenu)
               PopupMenuButton<_VideoAction>(
                 padding: EdgeInsets.zero,
                 tooltip: 'More options',
-                icon: const Icon(Icons.more_vert, size: 20),
+                icon: Icon(
+                  Icons.more_vert,
+                  size: 20,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
                 onSelected: (action) {
                   switch (action) {
+                    case _VideoAction.playAudio:
+                      onPlayAudio?.call();
                     case _VideoAction.playNext:
                       onPlayNext?.call();
                     case _VideoAction.addToQueue:
                       onAddToQueue?.call();
+                    case _VideoAction.toggleLike:
+                      onToggleLike?.call();
                   }
                 },
                 itemBuilder: (context) => <PopupMenuEntry<_VideoAction>>[
+                  if (onPlayAudio != null)
+                    const PopupMenuItem<_VideoAction>(
+                      value: _VideoAction.playAudio,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(Icons.headphones_rounded),
+                        title: Text('Listen in Audio mode'),
+                      ),
+                    ),
                   if (onPlayNext != null)
                     const PopupMenuItem<_VideoAction>(
                       value: _VideoAction.playNext,
@@ -141,6 +183,20 @@ class VideoTile extends StatelessWidget {
                         title: Text('Add to queue'),
                       ),
                     ),
+                  if (onToggleLike != null)
+                    PopupMenuItem<_VideoAction>(
+                      value: _VideoAction.toggleLike,
+                      child: ListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        leading: Icon(
+                          isLiked ? Icons.favorite : Icons.favorite_border,
+                        ),
+                        title: Text(
+                          isLiked ? 'Remove from Liked' : 'Save to Liked',
+                        ),
+                      ),
+                    ),
                 ],
               ),
           ],
@@ -150,4 +206,4 @@ class VideoTile extends StatelessWidget {
   }
 }
 
-enum _VideoAction { playNext, addToQueue }
+enum _VideoAction { playAudio, playNext, addToQueue, toggleLike }

@@ -1,11 +1,11 @@
 import 'dart:async';
 
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/providers.dart';
 import '../../widgets/error_view.dart';
-import '../../widgets/video_tile.dart';
+import '../../widgets/video_card.dart';
 import '../player/mini_player.dart';
 import '../player/open_player.dart';
 
@@ -73,36 +73,53 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
     return Scaffold(
       appBar: AppBar(
         titleSpacing: 0,
-        title: TextField(
-          controller: _controller,
-          focusNode: _focusNode,
-          autofocus: true,
-          textInputAction: TextInputAction.search,
-          decoration: InputDecoration(
-            hintText: 'Search videos',
-            border: InputBorder.none,
-            suffixIcon: IconButton(
-              icon: const Icon(Icons.clear),
-              onPressed: () {
-                _controller.clear();
-                _onChanged('');
-                _focusNode.requestFocus();
+        title: Padding(
+          padding: const EdgeInsets.only(right: 12),
+          child: Container(
+            height: 40,
+            decoration: BoxDecoration(
+              color: theme.colorScheme.surfaceContainerHighest,
+              borderRadius: BorderRadius.circular(20),
+            ),
+            alignment: Alignment.center,
+            child: TextField(
+              controller: _controller,
+              focusNode: _focusNode,
+              autofocus: true,
+              textInputAction: TextInputAction.search,
+              decoration: InputDecoration(
+                hintText: 'Search HmtYT',
+                border: InputBorder.none,
+                isDense: true,
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 16,
+                  vertical: 10,
+                ),
+                suffixIcon: IconButton(
+                  icon: const Icon(Icons.clear, size: 20),
+                  onPressed: () {
+                    _controller.clear();
+                    _onChanged('');
+                    _focusNode.requestFocus();
+                  },
+                ),
+              ),
+              onTap: () {
+                if (!_editing) {
+                  setState(() {
+                    _editing = true;
+                    _suggestionQuery = _controller.text.trim();
+                  });
+                }
               },
+              onChanged: _onChanged,
+              onSubmitted: _submit,
             ),
           ),
-          onTap: () {
-            if (!_editing) {
-              setState(() {
-                _editing = true;
-                _suggestionQuery = _controller.text.trim();
-              });
-            }
-          },
-          onChanged: _onChanged,
-          onSubmitted: _submit,
         ),
       ),
       body: _editing ? _buildSuggestions() : _buildResults(),
@@ -114,7 +131,7 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (_suggestionQuery.isEmpty) {
       final recents = ref.watch(recentSearchesProvider);
       if (recents.isEmpty) {
-        return const Center(child: Text('Type to search'));
+        return const Center(child: Text('Search songs, artists, or videos'));
       }
       return ListView(
         children: [
@@ -130,8 +147,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
               onTap: () => _submit(query),
             ),
           TextButton(
-            onPressed: () => unawaited(ref.read(recentSearchesProvider.notifier).clear()),
-            child: const Text('Clear history'),
+            onPressed: () =>
+                unawaited(ref.read(recentSearchesProvider.notifier).clear()),
+            child: const Text('Clear search history'),
           ),
         ],
       );
@@ -169,6 +187,9 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
 
   Widget _buildResults() {
     final state = ref.watch(searchProvider);
+    final likedIds = <String>{
+      for (final v in ref.watch(likedVideosProvider)) v.id,
+    };
 
     if (state.loading) {
       return const Center(child: CircularProgressIndicator());
@@ -176,7 +197,8 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
     if (state.error != null) {
       return ErrorView(
         message: 'Search failed.\n${state.error}',
-        onRetry: () => unawaited(ref.read(searchProvider.notifier).search(state.query)),
+        onRetry: () =>
+            unawaited(ref.read(searchProvider.notifier).search(state.query)),
       );
     }
     if (state.items.isEmpty) {
@@ -194,11 +216,20 @@ class _SearchScreenState extends ConsumerState<SearchScreen> {
           );
         }
         final video = state.items[index];
-        return VideoTile(
+        return VideoCard(
           video: video,
+          isLiked: likedIds.contains(video.id),
           onTap: () => playFromList(context, ref, state.items, index),
+          onPlayAudio: () => playFromList(
+            context,
+            ref,
+            state.items,
+            index,
+            audioOnly: true,
+          ),
           onPlayNext: () => playNextVideo(context, ref, video),
           onAddToQueue: () => enqueueVideo(context, ref, video),
+          onToggleLike: () => unawaited(toggleLikeVideo(context, ref, video)),
         );
       },
     );

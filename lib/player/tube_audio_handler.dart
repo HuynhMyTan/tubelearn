@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart'
@@ -11,10 +12,13 @@ import 'package:flutter/widgets.dart';
 import 'package:media_kit/media_kit.dart';
 import 'package:media_kit_video/media_kit_video.dart';
 
+import '../core/constants.dart';
 import '../data/models/stream_models.dart';
 import '../data/models/video_item.dart';
 import '../data/prefs_repository.dart';
 import '../data/youtube_service.dart';
+
+enum RepeatMode { off, all, one }
 
 /// Single owner of the media_kit [Player].
 ///
@@ -22,7 +26,7 @@ import '../data/youtube_service.dart';
 /// so there is exactly one audio engine and one audio session.
 class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   TubeAudioHandler({required this.youtube, required this.prefs}) {
-    player = Player(configuration: const PlayerConfiguration(title: 'TubeLearn'));
+    player = Player(configuration: const PlayerConfiguration(title: AppConstants.appName));
     videoController = VideoController(player);
     _listenToPlayer();
     WidgetsBinding.instance.addObserver(this);
@@ -38,10 +42,17 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   final List<StreamSubscription<dynamic>> _subscriptions = <StreamSubscription<dynamic>>[];
   final StreamController<QualityInfo> _qualityController =
       StreamController<QualityInfo>.broadcast();
+  final StreamController<bool> _audioOnlyController = StreamController<bool>.broadcast();
+  final StreamController<RepeatMode> _repeatController =
+      StreamController<RepeatMode>.broadcast();
+  final StreamController<List<VideoItem>> _historyController =
+      StreamController<List<VideoItem>>.broadcast();
+  final Random _random = Random();
 
   AudioSession? _session;
   ResolvedStreams? _resolved;
   QualityInfo _quality = QualityInfo.empty;
+  RepeatMode _repeatMode = RepeatMode.off;
 
   int _index = -1;
   int _loadToken = 0;
@@ -51,6 +62,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   bool _stopped = true;
   String? _error;
   bool _inBackground = false;
+  bool _audioOnly = false;
   bool _resumeAfterInterruption = false;
   DateTime _lastBroadcast = DateTime.fromMillisecondsSinceEpoch(0);
 
@@ -59,11 +71,67 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   QualityInfo get quality => _quality;
   Stream<QualityInfo> get qualityStream => _qualityController.stream;
 
+  bool get audioOnly => _audioOnly;
+  Stream<bool> get audioOnlyStream => _audioOnlyController.stream;
+
+  RepeatMode get repeatMode => _repeatMode;
+  Stream<RepeatMode> get repeatModeStream => _repeatController.stream;
+
+  Stream<List<VideoItem>> get historyStream => _historyController.stream;
+
   /// Replaces the queue with [videos] and starts playing [index].
-  Future<void> playVideos(List<VideoItem> videos, int index) async {
+  /// Optionally shuffles the list or enters Audio (Music) mode immediately.
+  Future<void> playVideos(
+    List<VideoItem> videos,
+    int index, {
+    bool shuffle = false,
+    bool? audioOnly,
+  }) async {
     if (videos.isEmpty || index < 0 || index >= videos.length) return;
-    queue.add(<MediaItem>[for (final v in videos) _toMediaItem(v)]);
-    await _playIndex(index);
+    if (audioOnly != null) {
+      await setAudioOnly(audioOnly);
+    }
+    final ordered = List<VideoItem>.of(videos);
+    var startIndex = index;
+    if (shuffle && ordered.length > 1) {
+      ordered.shuffle(_random);
+      startIndex = 0;
+    }
+    queue.add(<MediaItem>[for (final v in ordered) _toMediaItem(v)]);
+    await _playIndex(startIndex);
+  }
+
+  /// Toggles between Video (Watch) mode and Audio (Music) mode.
+  /// In Audio mode the video track is disabled to save battery and GPU work.
+  Future<void> setAudioOnly(bool value) async {
+    if (_audioOnly == value) return;
+    _audioOnly = value;
+    if (!_audioOnlyController.isClosed) _audioOnlyController.add(value);
+    await _syncVideoTrack();
+  }
+
+  /// Cycles repeat mode: off -> all -> one -> off.
+  void cycleRepeatMode() {
+    _repeatMode = switch (_repeatMode) {
+      RepeatMode.off => RepeatMode.all,
+      RepeatMode.all => RepeatMode.one,
+      RepeatMode.one => RepeatMode.off,
+    };
+    if (!_repeatController.isClosed) _repeatController.add(_repeatMode);
+    _broadcast();
+  }
+
+  /// Shuffles the remaining items in the queue while keeping the active item
+  /// playing cleanly at index 0.
+  void shuffleUpcoming() {
+    final current = List<MediaItem>.of(queue.value);
+    if (current.length <= 2 || _index < 0 || _index >= current.length) return;
+    final active = current.removeAt(_index);
+    current.shuffle(_random);
+    current.insert(0, active);
+    _index = 0;
+    queue.add(current);
+    _broadcast();
   }
 
   /// Inserts [video] right after the currently playing item, or plays it
@@ -119,6 +187,15 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     }
     queue.add(current);
     _broadcast();
+  }
+
+  /// Seeks relative to current position (e.g., -10s / +10s double-tap seek).
+  Future<void> seekBy(Duration delta) async {
+    final duration = player.state.duration;
+    final rawMs = player.state.position.inMilliseconds + delta.inMilliseconds;
+    final maxMs = duration.inMilliseconds;
+    final clamped = maxMs > 0 ? rawMs.clamp(0, maxMs) : max(0, rawMs);
+    await seek(Duration(milliseconds: clamped));
   }
 
   /// Switches quality for the current video, keeping position, and remembers the choice.
@@ -189,8 +266,12 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   @override
   Future<void> skipToNext() async {
-    if (_index + 1 < queue.value.length) {
+    final len = queue.value.length;
+    if (len == 0) return;
+    if (_index + 1 < len) {
       await _playIndex(_index + 1);
+    } else if (_repeatMode == RepeatMode.all) {
+      await _playIndex(0);
     }
   }
 
@@ -282,6 +363,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (index < 0 || index >= items.length) return;
 
     final token = ++_loadToken;
+    final currentItem = items[index];
     _index = index;
     _loading = true;
     _wantPlay = true;
@@ -290,11 +372,12 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _error = null;
     _resolved = null;
     _publishQuality(QualityInfo.empty);
-    mediaItem.add(items[index]);
+    mediaItem.add(currentItem);
     _broadcast();
+    unawaited(_recordHistory(currentItem));
 
     try {
-      final resolved = await youtube.resolveStreams(items[index].id);
+      final resolved = await youtube.resolveStreams(currentItem.id);
       if (token != _loadToken) return;
       _resolved = resolved;
 
@@ -321,6 +404,15 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _recordHistory(MediaItem item) async {
+    try {
+      final updated = await prefs.recordHistory(VideoItem.fromMediaItem(item));
+      if (!_historyController.isClosed) _historyController.add(updated);
+    } catch (_) {
+      // Non-fatal.
+    }
+  }
+
   /// Opens [option] (or the audio-only stream when there is no video option).
   Future<void> _open(
     QualityOption? option,
@@ -339,10 +431,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     await player.open(Media(primary.toString()), play: false);
     if (token != _loadToken) return;
 
-    if (_inBackground) {
-      await _setVideoEnabled(false);
-      if (token != _loadToken) return;
-    }
+    await _syncVideoTrack();
+    if (token != _loadToken) return;
 
     final separateAudio = option?.audioUrl;
     if (separateAudio != null) {
@@ -385,8 +475,19 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   void _onCompleted(bool completed) {
     if (!completed || _loading || _stopped) return;
+    if (_repeatMode == RepeatMode.one) {
+      unawaited(
+        seek(Duration.zero).then((_) {
+          if (!_stopped) return player.play();
+          return null;
+        }),
+      );
+      return;
+    }
     if (_index + 1 < queue.value.length) {
       unawaited(skipToNext());
+    } else if (_repeatMode == RepeatMode.all && queue.value.isNotEmpty) {
+      unawaited(_playIndex(0));
     } else {
       _ended = true;
       _wantPlay = false;
@@ -442,6 +543,11 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
         bufferedPosition: state.buffer,
         speed: state.rate,
         queueIndex: _index < 0 ? null : _index,
+        repeatMode: switch (_repeatMode) {
+          RepeatMode.off => AudioServiceRepeatMode.none,
+          RepeatMode.all => AudioServiceRepeatMode.all,
+          RepeatMode.one => AudioServiceRepeatMode.one,
+        },
         errorCode: _error == null ? null : 1,
         errorMessage: _error,
       ),
@@ -536,26 +642,27 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   // -------------------------------------------------------------- lifecycle --
 
   /// iOS forbids GPU work in the background and Android wastes battery, so drop
-  /// the video track while the app is not visible. Audio keeps playing.
+  /// the video track while the app is not visible or in Audio-only mode.
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     switch (state) {
       case AppLifecycleState.hidden:
       case AppLifecycleState.paused:
         _inBackground = true;
-        unawaited(_setVideoEnabled(false));
+        unawaited(_syncVideoTrack());
       case AppLifecycleState.resumed:
         _inBackground = false;
-        unawaited(_setVideoEnabled(true));
+        unawaited(_syncVideoTrack());
       case AppLifecycleState.inactive:
       case AppLifecycleState.detached:
         break;
     }
   }
 
-  Future<void> _setVideoEnabled(bool enabled) async {
+  Future<void> _syncVideoTrack() async {
+    final enableVideo = !_inBackground && !_audioOnly;
     try {
-      await player.setVideoTrack(enabled ? VideoTrack.auto() : VideoTrack.no());
+      await player.setVideoTrack(enableVideo ? VideoTrack.auto() : VideoTrack.no());
     } catch (_) {
       // Ignore: no media loaded yet.
     }

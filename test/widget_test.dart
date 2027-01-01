@@ -1,3 +1,4 @@
+import 'package:audio_service/audio_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tubelearn/core/constants.dart';
 import 'package:tubelearn/core/format.dart';
@@ -73,14 +74,49 @@ void main() {
   });
 
   group('VideoItem', () {
-    test('builds predictable artworkUrl', () {
+    test('builds predictable artworkUrl and round-trips toMap/fromMap', () {
       const item = VideoItem(
         id: 'dQw4w9WgXcQ',
-        title: 'Test',
+        title: 'Test Song',
         channel: 'Channel',
         thumbnailUrl: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/mqdefault.jpg',
+        duration: Duration(minutes: 3, seconds: 32),
+        viewCount: 1500000,
+        publishedText: '2w ago',
       );
       expect(item.artworkUrl, 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg');
+
+      final restored = VideoItem.fromMap(item.toMap());
+      expect(restored, isNotNull);
+      expect(restored!.id, item.id);
+      expect(restored.title, item.title);
+      expect(restored.channel, item.channel);
+      expect(restored.duration, item.duration);
+      expect(restored.viewCount, item.viewCount);
+      expect(restored.publishedText, item.publishedText);
+    });
+
+    test('converts from MediaItem', () {
+      final media = MediaItem(
+        id: 'abc123',
+        title: 'Track',
+        artist: 'Artist',
+        duration: const Duration(seconds: 90),
+        artUri: Uri.parse('https://i.ytimg.com/vi/abc123/hqdefault.jpg'),
+      );
+      final video = VideoItem.fromMediaItem(media);
+      expect(video.id, 'abc123');
+      expect(video.title, 'Track');
+      expect(video.channel, 'Artist');
+      expect(video.duration, const Duration(seconds: 90));
+    });
+  });
+
+  group('AppConstants', () {
+    test('branding and categories are configured', () {
+      expect(AppConstants.appName, 'HmtYT');
+      expect(AppConstants.homeCategories, isNotEmpty);
+      expect(AppConstants.musicCategories, isNotEmpty);
     });
   });
 

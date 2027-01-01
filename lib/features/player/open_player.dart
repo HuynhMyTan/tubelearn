@@ -1,31 +1,54 @@
 import 'dart:async';
 
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/providers.dart';
 import '../../data/models/video_item.dart';
 import '../player/player_screen.dart';
 
 /// Starts playing `items[index]` (with the whole list as the queue) and opens
-/// the player. If that video is already playing, only the screen is opened.
+/// the player. If that video is already playing (and mode/shuffle isn't changing),
+/// only the screen is opened.
 void playFromList(
   BuildContext context,
   WidgetRef ref,
   List<VideoItem> items,
-  int index,
-) {
+  int index, {
+  bool shuffle = false,
+  bool? audioOnly,
+}) {
+  if (items.isEmpty) return;
   final handler = ref.read(audioHandlerProvider);
   final navigator = Navigator.of(context);
-  if (handler.mediaItem.value?.id != items[index].id) {
-    unawaited(handler.playVideos(items, index));
+  final safeIndex = index.clamp(0, items.length - 1);
+  final sameVideo = !shuffle && handler.mediaItem.value?.id == items[safeIndex].id;
+
+  if (!sameVideo) {
+    unawaited(
+      handler.playVideos(
+        items,
+        safeIndex,
+        shuffle: shuffle,
+        audioOnly: audioOnly,
+      ),
+    );
+  } else if (audioOnly != null) {
+    unawaited(handler.setAudioOnly(audioOnly));
   }
-  unawaited(navigator.push(MaterialPageRoute<void>(builder: (_) => const PlayerScreen())));
+  unawaited(
+    navigator.push(
+      MaterialPageRoute<void>(builder: (_) => const PlayerScreen()),
+    ),
+  );
 }
 
 void openPlayer(BuildContext context) {
-  unawaited(Navigator.of(context)
-      .push(MaterialPageRoute<void>(builder: (_) => const PlayerScreen())));
+  unawaited(
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(builder: (_) => const PlayerScreen()),
+    ),
+  );
 }
 
 void playNextVideo(BuildContext context, WidgetRef ref, VideoItem video) {
@@ -36,6 +59,16 @@ void playNextVideo(BuildContext context, WidgetRef ref, VideoItem video) {
 void enqueueVideo(BuildContext context, WidgetRef ref, VideoItem video) {
   unawaited(ref.read(audioHandlerProvider).enqueue(video));
   _showSnack(context, 'Added to queue: ${video.title}');
+}
+
+Future<void> toggleLikeVideo(
+  BuildContext context,
+  WidgetRef ref,
+  VideoItem video,
+) async {
+  final saved = await ref.read(likedVideosProvider.notifier).toggle(video);
+  if (!context.mounted) return;
+  _showSnack(context, saved ? 'Saved to Liked' : 'Removed from Liked');
 }
 
 void _showSnack(BuildContext context, String message) {

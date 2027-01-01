@@ -1,11 +1,13 @@
 import 'package:audio_service/audio_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../data/models/stream_models.dart';
 import '../data/models/video_item.dart';
 import '../data/prefs_repository.dart';
 import '../data/youtube_service.dart';
 import '../player/tube_audio_handler.dart';
+import 'constants.dart';
 
 // --- Singletons created in main() and injected through ProviderScope.overrides --
 
@@ -20,6 +22,59 @@ final youtubeServiceProvider = Provider<YoutubeService>(
 final audioHandlerProvider = Provider<TubeAudioHandler>(
   (ref) => throw UnimplementedError('audioHandlerProvider must be overridden in main()'),
 );
+
+// --- Theme & Preferences ----------------------------------------------------
+
+class ThemeModeNotifier extends Notifier<ThemeMode> {
+  @override
+  ThemeMode build() =>
+      ref.read(prefsProvider).isDarkMode ? ThemeMode.dark : ThemeMode.light;
+
+  Future<void> toggle() async {
+    final nextDark = state != ThemeMode.dark;
+    await ref.read(prefsProvider).setDarkMode(nextDark);
+    state = nextDark ? ThemeMode.dark : ThemeMode.light;
+  }
+}
+
+final themeModeProvider =
+    NotifierProvider<ThemeModeNotifier, ThemeMode>(ThemeModeNotifier.new);
+
+class PreferredQualityNotifier extends Notifier<int?> {
+  @override
+  int? build() => ref.read(prefsProvider).preferredQuality;
+
+  Future<void> setQuality(int height) async {
+    await ref.read(prefsProvider).setPreferredQuality(height);
+    state = height;
+  }
+}
+
+final preferredQualityProvider =
+    NotifierProvider<PreferredQualityNotifier, int?>(PreferredQualityNotifier.new);
+
+// --- Favorites & Watch History ----------------------------------------------
+
+class LikedVideosNotifier extends Notifier<List<VideoItem>> {
+  @override
+  List<VideoItem> build() => ref.read(prefsProvider).likedVideos;
+
+  Future<bool> toggle(VideoItem video) async {
+    final updated = await ref.read(prefsProvider).toggleLiked(video);
+    state = updated;
+    return updated.any((v) => v.id == video.id);
+  }
+}
+
+final likedVideosProvider =
+    NotifierProvider<LikedVideosNotifier, List<VideoItem>>(LikedVideosNotifier.new);
+
+final historyProvider = StreamProvider<List<VideoItem>>((ref) async* {
+  final prefs = ref.watch(prefsProvider);
+  final handler = ref.watch(audioHandlerProvider);
+  yield prefs.watchHistory;
+  yield* handler.historyStream;
+});
 
 // --- Player streams ---------------------------------------------------------
 
@@ -53,10 +108,59 @@ final qualityProvider = StreamProvider.autoDispose<QualityInfo>((ref) async* {
   yield* handler.qualityStream;
 });
 
-// --- Home feed --------------------------------------------------------------
+final audioOnlyProvider = StreamProvider<bool>((ref) async* {
+  final handler = ref.watch(audioHandlerProvider);
+  yield handler.audioOnly;
+  yield* handler.audioOnlyStream;
+});
+
+final repeatModeProvider = StreamProvider<RepeatMode>((ref) async* {
+  final handler = ref.watch(audioHandlerProvider);
+  yield handler.repeatMode;
+  yield* handler.repeatModeStream;
+});
+
+final speedProvider = StreamProvider.autoDispose<double>((ref) async* {
+  final player = ref.watch(audioHandlerProvider).player;
+  yield player.state.rate;
+  yield* player.stream.rate;
+});
+
+// --- Home & Music feeds -----------------------------------------------------
+
+class SelectedIndexNotifier extends Notifier<int> {
+  @override
+  int build() => 0;
+
+  void select(int index) => state = index;
+}
+
+final homeCategoryIndexProvider =
+    NotifierProvider<SelectedIndexNotifier, int>(SelectedIndexNotifier.new);
+
+final musicCategoryIndexProvider =
+    NotifierProvider<SelectedIndexNotifier, int>(SelectedIndexNotifier.new);
 
 final feedProvider = FutureProvider<List<VideoItem>>((ref) async {
   final page = await ref.watch(youtubeServiceProvider).loadHomeFeed();
+  return page.items;
+});
+
+final homeCategoryFeedProvider =
+    FutureProvider.family<List<VideoItem>, int>((ref, categoryIndex) async {
+  final category = AppConstants.homeCategories[
+      categoryIndex.clamp(0, AppConstants.homeCategories.length - 1)];
+  final page =
+      await ref.watch(youtubeServiceProvider).loadCategoryFeed(category.queries);
+  return page.items;
+});
+
+final musicCategoryFeedProvider =
+    FutureProvider.family<List<VideoItem>, int>((ref, categoryIndex) async {
+  final category = AppConstants.musicCategories[
+      categoryIndex.clamp(0, AppConstants.musicCategories.length - 1)];
+  final page =
+      await ref.watch(youtubeServiceProvider).loadCategoryFeed(category.queries);
   return page.items;
 });
 
