@@ -114,7 +114,7 @@ final audioOnlyProvider = StreamProvider<bool>((ref) async* {
   yield* handler.audioOnlyStream;
 });
 
-final repeatModeProvider = StreamProvider<RepeatMode>((ref) async* {
+final repeatModeProvider = StreamProvider<PlaybackRepeatMode>((ref) async* {
   final handler = ref.watch(audioHandlerProvider);
   yield handler.repeatMode;
   yield* handler.repeatModeStream;

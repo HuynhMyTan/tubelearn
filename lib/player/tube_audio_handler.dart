@@ -18,7 +18,7 @@ import '../data/models/video_item.dart';
 import '../data/prefs_repository.dart';
 import '../data/youtube_service.dart';
 
-enum RepeatMode { off, all, one }
+enum PlaybackRepeatMode { off, all, one }
 
 /// Single owner of the media_kit [Player].
 ///
@@ -43,8 +43,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   final StreamController<QualityInfo> _qualityController =
       StreamController<QualityInfo>.broadcast();
   final StreamController<bool> _audioOnlyController = StreamController<bool>.broadcast();
-  final StreamController<RepeatMode> _repeatController =
-      StreamController<RepeatMode>.broadcast();
+  final StreamController<PlaybackRepeatMode> _repeatController =
+      StreamController<PlaybackRepeatMode>.broadcast();
   final StreamController<List<VideoItem>> _historyController =
       StreamController<List<VideoItem>>.broadcast();
   final Random _random = Random();
@@ -52,7 +52,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   AudioSession? _session;
   ResolvedStreams? _resolved;
   QualityInfo _quality = QualityInfo.empty;
-  RepeatMode _repeatMode = RepeatMode.off;
+  PlaybackRepeatMode _repeatMode = PlaybackRepeatMode.off;
 
   int _index = -1;
   int _loadToken = 0;
@@ -74,8 +74,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   bool get audioOnly => _audioOnly;
   Stream<bool> get audioOnlyStream => _audioOnlyController.stream;
 
-  RepeatMode get repeatMode => _repeatMode;
-  Stream<RepeatMode> get repeatModeStream => _repeatController.stream;
+  PlaybackRepeatMode get repeatMode => _repeatMode;
+  Stream<PlaybackRepeatMode> get repeatModeStream => _repeatController.stream;
 
   Stream<List<VideoItem>> get historyStream => _historyController.stream;
 
@@ -111,11 +111,11 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   }
 
   /// Cycles repeat mode: off -> all -> one -> off.
-  void cycleRepeatMode() {
+  void cyclePlaybackRepeatMode() {
     _repeatMode = switch (_repeatMode) {
-      RepeatMode.off => RepeatMode.all,
-      RepeatMode.all => RepeatMode.one,
-      RepeatMode.one => RepeatMode.off,
+      PlaybackRepeatMode.off => PlaybackRepeatMode.all,
+      PlaybackRepeatMode.all => PlaybackRepeatMode.one,
+      PlaybackRepeatMode.one => PlaybackRepeatMode.off,
     };
     if (!_repeatController.isClosed) _repeatController.add(_repeatMode);
     _broadcast();
@@ -270,7 +270,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (len == 0) return;
     if (_index + 1 < len) {
       await _playIndex(_index + 1);
-    } else if (_repeatMode == RepeatMode.all) {
+    } else if (_repeatMode == PlaybackRepeatMode.all) {
       await _playIndex(0);
     }
   }
@@ -475,7 +475,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   void _onCompleted(bool completed) {
     if (!completed || _loading || _stopped) return;
-    if (_repeatMode == RepeatMode.one) {
+    if (_repeatMode == PlaybackRepeatMode.one) {
       unawaited(
         seek(Duration.zero).then((_) {
           if (!_stopped) return player.play();
@@ -486,7 +486,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     }
     if (_index + 1 < queue.value.length) {
       unawaited(skipToNext());
-    } else if (_repeatMode == RepeatMode.all && queue.value.isNotEmpty) {
+    } else if (_repeatMode == PlaybackRepeatMode.all && queue.value.isNotEmpty) {
       unawaited(_playIndex(0));
     } else {
       _ended = true;
@@ -544,9 +544,9 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
         speed: state.rate,
         queueIndex: _index < 0 ? null : _index,
         repeatMode: switch (_repeatMode) {
-          RepeatMode.off => AudioServiceRepeatMode.none,
-          RepeatMode.all => AudioServiceRepeatMode.all,
-          RepeatMode.one => AudioServiceRepeatMode.one,
+          PlaybackRepeatMode.off => AudioServiceRepeatMode.none,
+          PlaybackRepeatMode.all => AudioServiceRepeatMode.all,
+          PlaybackRepeatMode.one => AudioServiceRepeatMode.one,
         },
         errorCode: _error == null ? null : 1,
         errorMessage: _error,

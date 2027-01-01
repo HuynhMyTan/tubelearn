@@ -119,7 +119,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final queue = ref.watch(queueProvider).value ?? const <MediaItem>[];
     final quality = ref.watch(qualityProvider).value ?? QualityInfo.empty;
     final audioOnly = ref.watch(audioOnlyProvider).value ?? false;
-    final repeatMode = ref.watch(repeatModeProvider).value ?? RepeatMode.off;
+    final repeatMode = ref.watch(repeatModeProvider).value ?? PlaybackRepeatMode.off;
     final speed = ref.watch(speedProvider).value ?? 1.0;
     final likedList = ref.watch(likedVideosProvider);
     final isLiked = item != null && likedList.any((v) => v.id == item.id);
@@ -291,7 +291,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                   ? null
                   : () => _showQualitySheet(context, handler, quality),
               onPickSpeed: () => _showSpeedSheet(context, handler, speed),
-              onCycleRepeat: handler.cycleRepeatMode,
+              onCycleRepeat: handler.cyclePlaybackRepeatMode,
               onShuffle: queue.length > 2 ? handler.shuffleUpcoming : null,
             ),
           ),
@@ -321,15 +321,15 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     IconButton(
                       tooltip: 'Repeat mode',
                       icon: Icon(
-                        repeatMode == RepeatMode.one
+                        repeatMode == PlaybackRepeatMode.one
                             ? Icons.repeat_one_rounded
                             : Icons.repeat_rounded,
                         size: 20,
-                        color: repeatMode == RepeatMode.off
+                        color: repeatMode == PlaybackRepeatMode.off
                             ? theme.colorScheme.onSurfaceVariant
                             : YtColors.red,
                       ),
-                      onPressed: handler.cycleRepeatMode,
+                      onPressed: handler.cyclePlaybackRepeatMode,
                     ),
                     IconButton(
                       tooltip: 'Shuffle queue',
@@ -871,7 +871,7 @@ class _MusicNowPlayingSection extends StatelessWidget {
   final bool busy;
   final String? error;
   final bool isLiked;
-  final RepeatMode repeatMode;
+  final PlaybackRepeatMode repeatMode;
   final VoidCallback? onToggleLike;
 
   @override
@@ -1026,13 +1026,13 @@ class _MusicNowPlayingSection extends StatelessWidget {
               IconButton(
                 tooltip: 'Repeat',
                 icon: Icon(
-                  repeatMode == RepeatMode.one
+                  repeatMode == PlaybackRepeatMode.one
                       ? Icons.repeat_one_rounded
                       : Icons.repeat_rounded,
                   size: 24,
-                  color: repeatMode == RepeatMode.off ? null : YtColors.red,
+                  color: repeatMode == PlaybackRepeatMode.off ? null : YtColors.red,
                 ),
-                onPressed: handler.cycleRepeatMode,
+                onPressed: handler.cyclePlaybackRepeatMode,
               ),
             ],
           ),
@@ -1061,7 +1061,7 @@ class _ActionPillRow extends StatelessWidget {
   final bool audioOnly;
   final QualityInfo quality;
   final double speed;
-  final RepeatMode repeatMode;
+  final PlaybackRepeatMode repeatMode;
   final VoidCallback? onToggleLike;
   final VoidCallback onToggleAudioOnly;
   final VoidCallback? onPickQuality;
@@ -1117,9 +1117,9 @@ class _ActionPillRow extends StatelessWidget {
     }
 
     final repeatLabel = switch (repeatMode) {
-      RepeatMode.off => 'Repeat',
-      RepeatMode.all => 'Repeat all',
-      RepeatMode.one => 'Repeat 1',
+      PlaybackRepeatMode.off => 'Repeat',
+      PlaybackRepeatMode.all => 'Repeat all',
+      PlaybackRepeatMode.one => 'Repeat 1',
     };
 
     return SizedBox(
@@ -1156,11 +1156,11 @@ class _ActionPillRow extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           pill(
-            icon: repeatMode == RepeatMode.one
+            icon: repeatMode == PlaybackRepeatMode.one
                 ? Icons.repeat_one_rounded
                 : Icons.repeat_rounded,
             label: repeatLabel,
-            iconColor: repeatMode == RepeatMode.off ? null : YtColors.red,
+            iconColor: repeatMode == PlaybackRepeatMode.off ? null : YtColors.red,
             onTap: onCycleRepeat,
           ),
           if (onShuffle != null) ...[
