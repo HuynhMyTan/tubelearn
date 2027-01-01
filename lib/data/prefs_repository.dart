@@ -279,6 +279,61 @@ class PrefsRepository {
   Future<void> _writeDownloads(List<DownloadItem> list) =>
       _box.put(_downloadsKey, <Map<String, dynamic>>[for (final d in list) d.toMap()]);
 
+  // ------------------------------------------------ taste personalization --
+
+  /// Builds personalized discovery queries ranked by what the user watches,
+  /// likes, saves to playlists, and searches for most frequently.
+  List<String> buildPersonalizedQueries({int maxQueries = 4}) {
+    final scores = <String, int>{};
+
+    void bump(String raw, int weight) {
+      final clean = raw.trim();
+      if (clean.length < 2) return;
+      scores[clean] = (scores[clean] ?? 0) + weight;
+    }
+
+    // History: recent items get extra weight
+    final history = watchHistory;
+    for (var i = 0; i < history.length; i++) {
+      final recencyBonus = i < 8 ? 3 : (i < 20 ? 2 : 1);
+      bump(history[i].channel, recencyBonus * 2);
+    }
+
+    // Liked videos: strong interest signal
+    for (final v in likedVideos) {
+      bump(v.channel, 5);
+    }
+
+    // Custom playlists: strong interest signal
+    for (final pl in playlists) {
+      for (final v in pl.items) {
+        bump(v.channel, 4);
+      }
+    }
+
+    // Recent searches: direct topic signal
+    final searches = recentSearches;
+    for (var i = 0; i < searches.length && i < 6; i++) {
+      bump(searches[i], 4 - (i ~/ 2));
+    }
+
+    if (scores.isEmpty) return const <String>[];
+
+    final ranked = scores.entries.toList()
+      ..sort((a, b) => b.value.compareTo(a.value));
+
+    final result = <String>[];
+    final seenLower = <String>{};
+    for (final entry in ranked) {
+      final lower = entry.key.toLowerCase();
+      if (seenLower.add(lower)) {
+        result.add(entry.key);
+        if (result.length >= maxQueries) break;
+      }
+    }
+    return result;
+  }
+
   // ------------------------------------------------------------ helpers --
 
   List<VideoItem> _readVideoList(String key) {

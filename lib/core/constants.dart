@@ -35,7 +35,7 @@ abstract final class AppConstants {
   ];
 
   static const List<FeedCategory> homeCategories = <FeedCategory>[
-    FeedCategory(label: 'All', queries: feedQueries),
+    FeedCategory(label: 'For You', queries: feedQueries),
     FeedCategory(
       label: 'Music',
       queries: <String>['official music video 2026', 'top music hits', 'popular songs'],

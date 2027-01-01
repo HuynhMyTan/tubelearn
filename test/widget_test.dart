@@ -150,6 +150,49 @@ void main() {
     });
   });
 
+  group('Discovery & deduplication', () {
+    VideoItem v(String id, String title, String channel) => VideoItem(
+          id: id,
+          title: title,
+          channel: channel,
+          thumbnailUrl: 'https://i.ytimg.com/vi/$id/mqdefault.jpg',
+        );
+
+    test('normalizeSongTitle strips MV/Lyrics/Remix noise', () {
+      expect(
+        YoutubeService.normalizeSongTitle('Chúng Ta Của Hiện Tại (Official MV) [4K]'),
+        YoutubeService.normalizeSongTitle('Chúng Ta Của Hiện Tại - Lyrics Audio'),
+      );
+    });
+
+    test('interleaveDiverse filters duplicate song uploads and caps channel spam', () {
+      final bucket1 = <VideoItem>[
+        v('1', 'Song A (Official MV)', 'Artist 1'),
+        v('2', 'Song A (Lyrics Video)', 'Lyrics Channel'),
+        v('3', 'Song B (Official MV)', 'Artist 1'),
+        v('4', 'Song C (Official MV)', 'Artist 1'),
+        v('5', 'Song D (Official MV)', 'Artist 1'),
+      ];
+      final bucket2 = <VideoItem>[
+        v('6', 'Song E Official', 'Artist 2'),
+        v('7', 'Song F Official', 'Artist 3'),
+      ];
+
+      final diverse = YoutubeService.interleaveDiverse(
+        <List<VideoItem>>[bucket1, bucket2],
+        excludeTitleSignature: YoutubeService.normalizeSongTitle('Song A'),
+        maxPerChannel: 2,
+      );
+
+      // Song A variants excluded, Artist 1 capped at 2 items, Artist 2 & 3 interleaved
+      final ids = <String>[for (final item in diverse) item.id];
+      expect(ids, isNot(contains('1')));
+      expect(ids, isNot(contains('2')));
+      expect(ids, containsAll(<String>['3', '4', '6', '7']));
+      expect(ids, isNot(contains('5')));
+    });
+  });
+
   group('AppConstants & formatters', () {
     test('branding and categories are configured', () {
       expect(AppConstants.appName, 'HmtYT');

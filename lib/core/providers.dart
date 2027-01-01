@@ -13,6 +13,7 @@ import '../data/sponsorblock_service.dart';
 import '../data/youtube_service.dart';
 import '../player/tube_audio_handler.dart';
 import 'constants.dart';
+import 'pip_controller.dart';
 
 // --- Singletons created in main() and injected through ProviderScope.overrides --
 
@@ -30,6 +31,10 @@ final sponsorBlockProvider = Provider<SponsorBlockService>(
 
 final downloadServiceProvider = Provider<DownloadService>(
   (ref) => throw UnimplementedError('downloadServiceProvider must be overridden in main()'),
+);
+
+final pipControllerProvider = Provider<PipController>(
+  (ref) => throw UnimplementedError('pipControllerProvider must be overridden in main()'),
 );
 
 final audioHandlerProvider = Provider<TubeAudioHandler>(
@@ -219,11 +224,24 @@ final speedProvider = StreamProvider.autoDispose<double>((ref) async* {
   yield* player.stream.rate;
 });
 
+final inPipProvider = StreamProvider<bool>((ref) async* {
+  final pip = ref.watch(pipControllerProvider);
+  yield pip.inPip;
+  yield* pip.inPipStream;
+});
+
 // --- Watch details (description, comments, related videos) ------------------
 
 final videoDetailsProvider =
-    FutureProvider.autoDispose.family<VideoDetails, String>((ref, videoId) {
-  return ref.watch(youtubeServiceProvider).loadVideoDetails(videoId);
+    FutureProvider.autoDispose.family<VideoDetails, String>((ref, videoId) async {
+  final youtube = ref.watch(youtubeServiceProvider);
+  final taste = ref.read(prefsProvider).buildPersonalizedQueries(maxQueries: 3);
+  final details = await youtube.loadVideoDetails(videoId, userTaste: taste);
+  // Warm up stream URLs for top 2 related videos so tapping them starts fast!
+  youtube.prefetchStreams(<String>[
+    for (final v in details.related.take(2)) v.id,
+  ]);
+  return details;
 });
 
 // --- Home & Music feeds -----------------------------------------------------
@@ -248,19 +266,34 @@ final feedProvider = FutureProvider<List<VideoItem>>((ref) async {
 
 final homeCategoryFeedProvider =
     FutureProvider.family<List<VideoItem>, int>((ref, categoryIndex) async {
-  final category = AppConstants.homeCategories[
-      categoryIndex.clamp(0, AppConstants.homeCategories.length - 1)];
-  final page =
-      await ref.watch(youtubeServiceProvider).loadCategoryFeed(category.queries);
+  final youtube = ref.watch(youtubeServiceProvider);
+  final prefs = ref.read(prefsProvider);
+  final VideoPage page;
+  if (categoryIndex == 0) {
+    final taste = prefs.buildPersonalizedQueries(maxQueries: 4);
+    final recentIds = <String>{
+      for (final v in prefs.watchHistory.take(8)) v.id,
+    };
+    page = await youtube.loadHomeFeed(
+      tasteQueries: taste,
+      recentlyWatchedIds: recentIds,
+    );
+  } else {
+    final category = AppConstants.homeCategories[
+        categoryIndex.clamp(0, AppConstants.homeCategories.length - 1)];
+    page = await youtube.loadCategoryFeed(category.queries);
+  }
+  youtube.prefetchStreams(<String>[for (final v in page.items.take(2)) v.id]);
   return page.items;
 });
 
 final musicCategoryFeedProvider =
     FutureProvider.family<List<VideoItem>, int>((ref, categoryIndex) async {
+  final youtube = ref.watch(youtubeServiceProvider);
   final category = AppConstants.musicCategories[
       categoryIndex.clamp(0, AppConstants.musicCategories.length - 1)];
-  final page =
-      await ref.watch(youtubeServiceProvider).loadCategoryFeed(category.queries);
+  final page = await youtube.loadCategoryFeed(category.queries);
+  youtube.prefetchStreams(<String>[for (final v in page.items.take(2)) v.id]);
   return page.items;
 });
 
@@ -335,10 +368,13 @@ class SearchNotifier extends Notifier<SearchState> {
     state = SearchState(query: q, loading: true);
     await ref.read(recentSearchesProvider.notifier).add(q);
     try {
-      final page = await ref.read(youtubeServiceProvider).search(q);
+      final taste = ref.read(prefsProvider).buildPersonalizedQueries(maxQueries: 2);
+      final youtube = ref.read(youtubeServiceProvider);
+      final page = await youtube.searchExpanded(q, userTaste: taste);
       if (generation != _generation) return;
       _page = page;
-      state = SearchState(query: q, items: page.items, hasMore: page.items.isNotEmpty);
+      youtube.prefetchStreams(<String>[for (final v in page.items.take(2)) v.id]);
+      state = SearchState(query: q, items: page.items, hasMore: page.canLoadMore);
     } catch (e) {
       if (generation != _generation) return;
       state = SearchState(query: q, error: e);

@@ -25,6 +25,7 @@ class ResolvedStreams {
     required this.options,
     required this.userAgent,
     this.audioOnlyUrl,
+    this.pipUrl,
   });
 
   final String videoId;
@@ -33,8 +34,12 @@ class ResolvedStreams {
   final List<QualityOption> options;
   final Uri? audioOnlyUrl;
 
-  /// Stream URLs are tied to the client that requested them; mpv must send the
-  /// same user agent or googlevideo may answer 403.
+  /// Single-URL stream (HLS m3u8 or muxed MP4) playable natively by iOS AVPlayer
+  /// for Picture-in-Picture mode.
+  final Uri? pipUrl;
+
+  /// Stream URLs are tied to the client that requested them; mpv / AVPlayer must
+  /// send the same user agent or googlevideo may answer 403.
   final String userAgent;
 
   bool get isPlayable => options.isNotEmpty || audioOnlyUrl != null;

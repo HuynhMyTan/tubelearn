@@ -5,6 +5,7 @@ import 'package:media_kit/media_kit.dart';
 
 import 'app.dart';
 import 'core/constants.dart';
+import 'core/pip_controller.dart';
 import 'core/providers.dart';
 import 'data/download_service.dart';
 import 'data/prefs_repository.dart';
@@ -21,6 +22,7 @@ Future<void> main() async {
   final youtube = YoutubeService();
   final sponsorBlock = SponsorBlockService();
   final downloads = DownloadService(youtube: youtube, prefs: prefs);
+  final pip = PipController();
 
   // audio_service wires the handler to the Android foreground service /
   // media session and the iOS remote command center + Now Playing info.
@@ -29,6 +31,7 @@ Future<void> main() async {
       youtube: youtube,
       prefs: prefs,
       sponsorBlock: sponsorBlock,
+      pip: pip,
     ),
     config: const AudioServiceConfig(
       androidNotificationChannelId: AppConstants.notificationChannelId,
@@ -47,6 +50,7 @@ Future<void> main() async {
         youtubeServiceProvider.overrideWithValue(youtube),
         sponsorBlockProvider.overrideWithValue(sponsorBlock),
         downloadServiceProvider.overrideWithValue(downloads),
+        pipControllerProvider.overrideWithValue(pip),
         audioHandlerProvider.overrideWithValue(handler),
       ],
       child: const App(),

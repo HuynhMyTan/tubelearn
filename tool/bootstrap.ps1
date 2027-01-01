@@ -10,6 +10,7 @@ $keep = @(
   'android/app/src/main/AndroidManifest.xml',
   'android/app/src/main/kotlin/dev/learn/tubelearn/MainActivity.kt',
   'ios/Runner/Info.plist',
+  'ios/Runner/AppDelegate.swift',
   'ios/Podfile'
 )
 

@@ -221,6 +221,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
     final speed = ref.watch(speedProvider).value ?? 1.0;
     final activePlaylist = ref.watch(activePlaylistProvider).value;
     final sleepTimer = ref.watch(sleepTimerProvider).value ?? SleepTimerStatus.off;
+    final inPip = ref.watch(inPipProvider).value ?? false;
     final likedList = ref.watch(likedVideosProvider);
     final downloads = ref.watch(downloadsProvider).value ?? const <DownloadItem>[];
     final dlProgressMap =
@@ -245,6 +246,21 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
 
     final currentVideo = details?.video ??
         (item == null ? null : VideoItem.fromMediaItem(item));
+
+    // When Android OS shrinks the Activity into a floating PiP window, show
+    // ONLY the pure edge-to-edge video surface without controls or chrome.
+    if (inPip && !audioOnly) {
+      return Scaffold(
+        backgroundColor: Colors.black,
+        body: Center(
+          child: Video(
+            controller: handler.videoController,
+            controls: NoVideoControls,
+            pauseUponEnteringBackgroundMode: false,
+          ),
+        ),
+      );
+    }
 
     if (_fullscreen && !audioOnly) {
       return PopScope(
@@ -518,6 +534,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
                     onDownload: currentVideo == null
                         ? null
                         : () => showDownloadSheet(context, ref, currentVideo),
+                    onEnterPip: () => unawaited(handler.enterPip()),
                     onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
                     onPickQuality: quality.heights.isEmpty
                         ? null
@@ -1025,6 +1042,7 @@ class _PlayerScreenState extends ConsumerState<PlayerScreen> {
               isFullscreen: isFullscreen,
               onMinimize: () => Navigator.of(context).maybePop(),
               onToggleAudioOnly: () => unawaited(handler.setAudioOnly(true)),
+              onEnterPip: () => unawaited(handler.enterPip()),
               onInteraction: _scheduleControlsHide,
               onToggleFullscreen: () => unawaited(_setFullscreen(!isFullscreen)),
               onPickQuality: quality.heights.isEmpty
@@ -1612,6 +1630,7 @@ class _VideoOverlayControls extends StatelessWidget {
     required this.isFullscreen,
     required this.onMinimize,
     required this.onToggleAudioOnly,
+    required this.onEnterPip,
     required this.onInteraction,
     required this.onToggleFullscreen,
     required this.onPickSleepTimer,
@@ -1627,6 +1646,7 @@ class _VideoOverlayControls extends StatelessWidget {
   final bool isFullscreen;
   final VoidCallback onMinimize;
   final VoidCallback onToggleAudioOnly;
+  final VoidCallback onEnterPip;
   final VoidCallback onInteraction;
   final VoidCallback onToggleFullscreen;
   final VoidCallback onPickSleepTimer;
@@ -1684,7 +1704,19 @@ class _VideoOverlayControls extends StatelessWidget {
                   ),
                   onPressed: onToggleAudioOnly,
                 ),
-                const SizedBox(width: 4),
+                const SizedBox(width: 2),
+                IconButton(
+                  tooltip: 'Picture-in-Picture',
+                  icon: const Icon(
+                    Icons.picture_in_picture_alt_rounded,
+                    size: 20,
+                    color: Colors.white,
+                  ),
+                  onPressed: () {
+                    onInteraction();
+                    onEnterPip();
+                  },
+                ),
                 IconButton(
                   tooltip: 'Sleep timer',
                   icon: Icon(
@@ -2039,6 +2071,7 @@ class _ActionPillRow extends StatelessWidget {
     this.onToggleLike,
     this.onSaveToPlaylist,
     this.onDownload,
+    this.onEnterPip,
     this.onPickQuality,
   });
 
@@ -2053,6 +2086,7 @@ class _ActionPillRow extends StatelessWidget {
   final VoidCallback? onToggleLike;
   final VoidCallback? onSaveToPlaylist;
   final VoidCallback? onDownload;
+  final VoidCallback? onEnterPip;
   final VoidCallback onToggleAudioOnly;
   final VoidCallback? onPickQuality;
   final VoidCallback onPickSpeed;
@@ -2140,6 +2174,14 @@ class _ActionPillRow extends StatelessWidget {
             label: 'Save',
             onTap: onSaveToPlaylist,
           ),
+          if (onEnterPip != null) ...[
+            const SizedBox(width: 8),
+            pill(
+              icon: Icons.picture_in_picture_alt_rounded,
+              label: 'PiP',
+              onTap: onEnterPip,
+            ),
+          ],
           const SizedBox(width: 8),
           pill(
             icon: isDownloaded
