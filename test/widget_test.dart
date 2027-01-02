@@ -174,24 +174,66 @@ void main() {
       expect(artists, contains('Hngle'));
     });
 
-    test('buildDiscoveryQueries targets diverse multi-artist Official MVs without locking to one singer', () {
-      final queries = YoutubeService.buildDiscoveryQueries(
-        title: 'Hngle - Tìm em ft. Bảo Anh | Official Music Video',
-        channel: 'HNGLE / hưng lê',
+    test('detectMusicGenre classifies V-Pop, V-Indie, V-Rap, K-Pop, and US-UK', () {
+      expect(
+        YoutubeService.detectMusicGenre(
+          'Hngle - Tìm em ft. Bảo Anh | Official Music Video',
+          'HNGLE / hưng lê',
+          const <String>[],
+        ),
+        'vindie',
+      );
+      expect(
+        YoutubeService.detectMusicGenre(
+          '[Official MV] Ngày Ta Có Nhau - LyLy x Anh Tú',
+          'LyLy Official',
+          const <String>[],
+        ),
+        'vpop',
+      );
+      expect(
+        YoutubeService.detectMusicGenre(
+          'HIEUTHUHAI - Ngủ Một Mình | Official MV',
+          'HIEUTHUHAI',
+          const <String>[],
+        ),
+        'vrap',
+      );
+      expect(
+        YoutubeService.detectMusicGenre(
+          'BLACKPINK - Shut Down M/V',
+          'BLACKPINK',
+          const <String>[],
+        ),
+        'kpop',
+      );
+    });
+
+    test('buildDiscoveryQueries advances cursor to fetch genuinely fresh Official MVs per track', () {
+      final batch1 = YoutubeService.buildDiscoveryQueries(
+        title: '[Official MV] Ngày Ta Có Nhau - LyLy x Anh Tú',
+        channel: 'LyLy Official',
         isMusic: true,
         userTaste: const <String>[],
+        cursor: 0,
       );
-      expect(queries.length, 4);
+      final batch2 = YoutubeService.buildDiscoveryQueries(
+        title: 'Sơn Tùng M-TP - Chúng Ta Của Tương Lai | Official MV',
+        channel: 'Sơn Tùng M-TP Official',
+        isMusic: true,
+        userTaste: const <String>[],
+        cursor: 3,
+      );
+      expect(batch1.length, 4);
+      expect(batch2.length, 4);
+      // Consecutive tracks pull DIFFERENT queries (not just a shuffled copy!)
+      expect(batch1.take(3).toSet().intersection(batch2.take(3).toSet()), isEmpty);
       expect(
-        queries.every((q) => q.toLowerCase().contains('official')),
+        batch1.every((q) => q.toLowerCase().contains('official')),
         isTrue,
       );
       expect(
-        queries.any((q) => q.toLowerCase().contains('hngle')),
-        isFalse,
-      );
-      expect(
-        queries.any((q) => q.toLowerCase().contains('tuyển chọn')),
+        batch1.any((q) => q.toLowerCase().contains('tuyển chọn')),
         isFalse,
       );
     });

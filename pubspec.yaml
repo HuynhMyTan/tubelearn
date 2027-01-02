@@ -1,7 +1,7 @@
 name: tubelearn
 description: HmtYT - A personal, open-source YouTube-style video and music client built with Flutter.
 publish_to: "none"
-version: 0.6.0+6
+version: 0.7.0+7
 
 environment:
   sdk: ^3.6.0

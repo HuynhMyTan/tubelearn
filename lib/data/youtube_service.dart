@@ -52,6 +52,8 @@ class YoutubeService {
   final Map<String, Future<ResolvedStreams>> _inFlightStreams =
       <String, Future<ResolvedStreams>>{};
   final Map<String, VideoDetails> _detailsCache = <String, VideoDetails>{};
+  final Map<String, int> _genreCursors = <String, int>{};
+  final List<String> _recentlyShownRelatedIds = <String>[];
 
   static const Duration _cacheTtl = Duration(minutes: 25);
 
@@ -262,11 +264,24 @@ class YoutubeService {
     throw lastError ?? StateError('The feed returned no videos.');
   }
 
-  Future<List<VideoItem>> _safeSearchItems(String query) async {
+  Future<List<VideoItem>> _safeSearchItems(
+    String query, {
+    bool fetchSecondPage = false,
+  }) async {
     try {
       final list = await _yt.search
           .search(query)
           .timeout(const Duration(seconds: 7));
+      if (fetchSecondPage) {
+        try {
+          final page2 = await list.nextPage().timeout(const Duration(seconds: 5));
+          if (page2 != null && page2.isNotEmpty) {
+            return mapVideos(page2);
+          }
+        } catch (_) {
+          // Fall back to page 1.
+        }
+      }
       return mapVideos(list);
     } catch (_) {
       return const <VideoItem>[];
@@ -344,20 +359,31 @@ class YoutubeService {
 
     final isMusic = _looksLikeMusicText(title, channel, duration);
     final allowRemixOrMix = _explicitlyRequestsRemixOrMix(title);
+    final genre = isMusic ? detectMusicGenre(title, channel, userTaste) : 'video';
+    final cursor = _genreCursors[genre] ?? 0;
+    final poolLen = (_genreQueryPools[genre]?.length ?? 8).clamp(1, 100);
+    final useSecondPage = isMusic && ((cursor ~/ poolLen) % 2 == 1);
+    _genreCursors[genre] = cursor + 3;
 
     final discoveryQueries = buildDiscoveryQueries(
       title: title,
       channel: channel,
       isMusic: isMusic,
       userTaste: userTaste,
+      cursor: cursor,
     );
 
-    // 2. Run native related, multi-artist Official MV discovery, and comments IN PARALLEL
-    final nativeRelatedFuture =
-        ytVideo == null ? Future<List<VideoItem>>.value(const <VideoItem>[]) : _safeRelatedVideos(ytVideo);
+    // 2. Run native related, fresh genre Official MV discovery, and comments IN PARALLEL
+    final nativeRelatedFuture = ytVideo == null
+        ? Future<List<VideoItem>>.value(const <VideoItem>[])
+        : _safeRelatedVideos(ytVideo);
     final searchBucketsFuture = Future.wait<List<VideoItem>>(
       <Future<List<VideoItem>>>[
-        for (final q in discoveryQueries) _safeSearchItems(q),
+        for (var i = 0; i < discoveryQueries.length; i++)
+          _safeSearchItems(
+            discoveryQueries[i],
+            fetchSecondPage: useSecondPage && i < 2,
+          ),
       ],
     );
     final commentsFuture = ytVideo == null
@@ -372,15 +398,16 @@ class YoutubeService {
 
     final currentSig = normalizeSongTitle(title);
 
-    // First pass: broad multi-artist Official MVs (max 1 song per channel so NO
-    // single artist dominates; filters out remixes and long compilation mixes).
+    // Pass 1: genuinely FRESH multi-artist Official MVs (skipping videos that
+    // were just shown under previous tracks + max 1 song per channel!)
     final buckets = isMusic
         ? <List<VideoItem>>[...searchBuckets, nativeRelated]
         : <List<VideoItem>>[nativeRelated, ...searchBuckets];
 
+    final freshExcludeIds = <String>{videoId, ..._recentlyShownRelatedIds};
     var diverseRelated = interleaveDiverse(
       buckets,
-      excludeIds: <String>{videoId},
+      excludeIds: freshExcludeIds,
       excludeTitleSignature: currentSig,
       maxPerChannel: isMusic ? 1 : 2,
       maxTotal: 30,
@@ -388,7 +415,21 @@ class YoutubeService {
       preferOfficialMvs: isMusic && !allowRemixOrMix,
     );
 
-    // Safety fallback if strict 1-per-channel filter returned very few items
+    // Pass 2: if fresh exclusion left fewer than 16 items, top up from unseen-in-list items
+    if (diverseRelated.length < 16) {
+      final topUp = interleaveDiverse(
+        buckets,
+        excludeIds: <String>{videoId, for (final v in diverseRelated) v.id},
+        excludeTitleSignature: currentSig,
+        maxPerChannel: isMusic ? 1 : 2,
+        maxTotal: 26 - diverseRelated.length,
+        filterOutRemixesAndMixes: isMusic && !allowRemixOrMix,
+        preferOfficialMvs: isMusic && !allowRemixOrMix,
+      );
+      diverseRelated = <VideoItem>[...diverseRelated, ...topUp];
+    }
+
+    // Pass 3: safety fallback if strict 1-per-channel filter returned very few items
     if (diverseRelated.length < 10) {
       final relaxed = interleaveDiverse(
         buckets,
@@ -396,22 +437,18 @@ class YoutubeService {
         excludeTitleSignature: currentSig,
         maxPerChannel: 2,
         maxTotal: 25 - diverseRelated.length,
-        filterOutRemixesAndMixes: isMusic && !allowRemixOrMix,
-        preferOfficialMvs: isMusic && !allowRemixOrMix,
+        filterOutRemixesAndMixes: false,
       );
       diverseRelated = <VideoItem>[...diverseRelated, ...relaxed];
     }
 
-    if (diverseRelated.length < 8) {
-      final unrestricted = interleaveDiverse(
-        buckets,
-        excludeIds: <String>{videoId, for (final v in diverseRelated) v.id},
-        excludeTitleSignature: currentSig,
-        maxPerChannel: 3,
-        maxTotal: 25 - diverseRelated.length,
-        filterOutRemixesAndMixes: false,
-      );
-      diverseRelated = <VideoItem>[...diverseRelated, ...unrestricted];
+    // Remember shown IDs so the NEXT song gets a genuinely new set of Official MVs!
+    for (final v in diverseRelated.take(20)) {
+      _recentlyShownRelatedIds.remove(v.id);
+      _recentlyShownRelatedIds.add(v.id);
+    }
+    if (_recentlyShownRelatedIds.length > 90) {
+      _recentlyShownRelatedIds.removeRange(0, _recentlyShownRelatedIds.length - 90);
     }
 
     final details = VideoDetails(
@@ -577,59 +614,279 @@ class YoutubeService {
     return artists;
   }
 
-  /// Builds broad, multi-artist Official MV discovery queries so music
-  /// recommendations pull from MANY different singers without favoring any
-  /// single artist — while still avoiding remixes and long ballad mixes.
+  /// Large, distinct Official MV query banks per genre so switching tracks
+  /// fetches genuinely NEW songs across many artists instead of recycling the
+  /// same list in a shuffled order.
+  static const Map<String, List<String>> _genreQueryPools = <String, List<String>>{
+    'vpop': <String>[
+      'vpop official music video 2026',
+      'nhac tre official mv 2025',
+      'official music video viet nam 2024',
+      'top hit vpop official music video',
+      'nhac tre moi ra mat official mv',
+      'ballad viet official music video',
+      'vpop trending official mv',
+      'nhac tinh yeu viet nam official mv',
+      'ca khuc vpop hot official music video',
+      'vpop bxh official music video',
+      'mv ca nhac viet nam moi nhat',
+      'nhac pop viet nam official mv',
+      'nhac viet buon official music video',
+      'vpop hit official mv 2023',
+      'nhac tre hay nhat official music video',
+      'vpop official video moi',
+    ],
+    'vindie': <String>[
+      'nhac indie viet official mv',
+      'r&b viet nam official music video',
+      'nhac chill viet official mv',
+      'vpop indie 2025 official music video',
+      'indie viet nam hay official mv',
+      'nhac tre chill official music video',
+      'acoustic viet nam official mv',
+      'vpop r&b moi nhat official mv',
+      'nhac viet nhe nhang official music video',
+      'indie pop viet nam official mv',
+      'nhac underground viet official mv',
+      'vpop lo-fi chill official music video',
+    ],
+    'vrap': <String>[
+      'rap viet official music video',
+      'hip hop viet nam official mv',
+      'vrap 2025 official music video',
+      'rap love viet nam official mv',
+      'rap viet moi nhat official mv',
+      'melodic rap viet official music video',
+      'vrap hit official mv',
+      'hip hop viet 2024 official mv',
+      'rap chill viet official music video',
+      'underground rap viet official mv',
+    ],
+    'kpop': <String>[
+      'kpop official mv 2026',
+      'kpop official music video 2025',
+      'kpop hit songs official mv',
+      'korean pop official music video 2024',
+      'new kpop official mv',
+      'kpop girl group official music video',
+      'kpop boy group official mv',
+      'korean r&b official music video',
+      'kpop trending official mv',
+      'kpop solo official music video',
+    ],
+    'usrap': <String>[
+      'hip hop official music video 2025',
+      'r&b official music video 2026',
+      'rap official music video popular',
+      'melodic rap official music video',
+      'us uk r&b official mv',
+      'trap official music video 2024',
+      'top hip hop official music video',
+      'soul r&b official music video',
+      'new rap official music video',
+      'alternative r&b official video',
+    ],
+    'edm': <String>[
+      'edm official music video 2025',
+      'electronic pop official music video',
+      'melodic house official music video',
+      'dance pop official music video 2026',
+      'future bass official music video',
+      'progressive house official video',
+      'electronic dance official mv',
+      'top edm hits official music video',
+    ],
+    'uspop': <String>[
+      'official music video 2026 popular',
+      'top pop hits official music video 2025',
+      'new official music video 2024',
+      'us uk pop official music video',
+      'billboard hits official music video',
+      'indie pop official music video',
+      'synth pop official music video',
+      'alternative pop official mv',
+      'trending pop official music video',
+      'acoustic pop official music video',
+      'best pop songs official music video',
+      'vevo official music video hits',
+    ],
+  };
+
+  /// Detects the music genre/vibe of the current track + user's listening taste.
+  static String detectMusicGenre(
+    String title,
+    String channel,
+    List<String> userTaste,
+  ) {
+    final text = '$title $channel'.toLowerCase();
+    if (RegExp(r'[\uAC00-\uD7AF]').hasMatch(text) ||
+        const <String>[
+          'kpop',
+          'k-pop',
+          'blackpink',
+          'bts',
+          'aespa',
+          'newjeans',
+          'ive',
+          'twice',
+          'stray kids',
+          'seventeen',
+          'jungkook',
+          'bigbang',
+          'g-dragon',
+          'babymonster',
+          'le sserafim',
+          'enhypen',
+          'illit',
+        ].any(text.contains)) {
+      return 'kpop';
+    }
+
+    final isVietnamese = _looksVietnamese('$title $channel');
+    if (isVietnamese) {
+      if (const <String>[
+        'rap',
+        'hiphop',
+        'hip-hop',
+        'drill',
+        'cypher',
+        'rhyder',
+        'hieuthuhai',
+        'mck',
+        'wxrdie',
+        'tlinh',
+        'obito',
+        'low g',
+        'đen',
+        'binz',
+        'karik',
+        'bray',
+        'andree',
+        'justatee',
+        'suboi',
+        '16 typh',
+        'rapper',
+      ].any(text.contains)) {
+        return 'vrap';
+      }
+      if (const <String>[
+        'indie',
+        'chill',
+        'r&b',
+        'lofi',
+        'lo-fi',
+        'ngọt',
+        'cá hồi hoang',
+        'thịnh suy',
+        'madihu',
+        'marzuz',
+        'wren evans',
+        'grey d',
+        'hngle',
+        'táo',
+        'hoàng dũng',
+        'chillies',
+        'vũ.',
+        'datkaa',
+        'o.lew',
+        'bùi trường linh',
+      ].any(text.contains)) {
+        return 'vindie';
+      }
+      return 'vpop';
+    }
+
+    if (const <String>[
+      'edm',
+      'house',
+      'techno',
+      'trance',
+      'dubstep',
+      'alan walker',
+      'martin garrix',
+      'avicii',
+      'calvin harris',
+      'david guetta',
+      'kygo',
+      'illenium',
+      'marshmello',
+      'chainsmokers',
+      'zedd',
+    ].any(text.contains)) {
+      return 'edm';
+    }
+
+    if (const <String>[
+      'rap',
+      'hip hop',
+      'hip-hop',
+      'r&b',
+      'drake',
+      'kendrick',
+      'travis scott',
+      'weeknd',
+      'sza',
+      'frank ocean',
+      'post malone',
+      'eminem',
+      'future',
+      'metro boomin',
+      'playboi',
+      'central cee',
+      'kanye',
+      'chris brown',
+    ].any(text.contains)) {
+      return 'usrap';
+    }
+
+    // If title/channel had no language markers, check if user mostly listens to Vietnamese
+    if (userTaste.any(_looksVietnamese)) {
+      return 'vpop';
+    }
+    return 'uspop';
+  }
+
+  /// Builds genuinely fresh, genre-matched Official MV discovery queries using
+  /// a rotating [cursor] across a large query bank so every new track pulls a
+  /// brand-new diverse batch of artists instead of repeating the same list.
   static List<String> buildDiscoveryQueries({
     required String title,
     required String channel,
     required bool isMusic,
     required List<String> userTaste,
+    int cursor = 0,
   }) {
     final queries = <String>[];
     final mainArtist = _cleanArtistName(channel);
 
     if (isMusic) {
-      final isVietnamese = _looksVietnamese('$title $channel');
-      if (isVietnamese) {
-        queries.addAll(const <String>[
-          'vpop official music video',
-          'nhac tre official mv moi nhat',
-          'official music video nhac viet hay',
-          'top vpop official mv',
-        ]);
-      } else {
-        queries.addAll(const <String>[
-          'official music video popular songs',
-          'top hits official music video',
-          'new official music video',
-          'pop official music video',
-        ]);
+      final genre = detectMusicGenre(title, channel, userTaste);
+      final pool = _genreQueryPools[genre] ?? _genreQueryPools['uspop']!;
+      final start = cursor % pool.length;
+      for (var i = 0; i < 3 && i < pool.length; i++) {
+        queries.add(pool[(start + i) % pool.length]);
       }
-      // Rotate query order based on current title hash so every video shows
-      // a fresh mix of Official MVs from different artists.
-      if (queries.length > 1 && title.isNotEmpty) {
-        final shift = title.hashCode.abs() % queries.length;
-        if (shift > 0) {
-          final rotated = <String>[
-            ...queries.skip(shift),
-            ...queries.take(shift),
-          ];
-          queries
-            ..clear()
-            ..addAll(rotated);
+      // 4th slot: blend user's own genre/search taste or another distinct genre slot
+      if (userTaste.isNotEmpty) {
+        final tasteItem = userTaste[cursor % userTaste.length];
+        if (!tasteItem.toLowerCase().contains('official')) {
+          queries.add('$tasteItem official music video');
+        } else {
+          queries.add(tasteItem);
         }
+      } else if (pool.length > 3) {
+        queries.add(pool[(start + 3) % pool.length]);
       }
     } else {
-      if (mainArtist.isNotEmpty) {
-        queries.add(mainArtist);
-      }
       final topic = _extractTopicKeywords(title);
       if (topic.isNotEmpty) {
         queries.add(topic);
       }
+      if (mainArtist.isNotEmpty) {
+        queries.add(mainArtist);
+      }
       if (userTaste.isNotEmpty) {
-        queries.add(userTaste.first);
+        queries.add(userTaste[cursor % userTaste.length]);
       }
     }
     return queries.take(4).toList();
@@ -788,16 +1045,17 @@ class YoutubeService {
     String videoId, {
     ResolvedStreams? existing,
   }) async {
-    // 1. Try YouTube's iOS client directly (gives Apple-native HLS m3u8 / MP4!)
-    try {
+    Future<({Uri url, String userAgent})> tryAppleClient(
+      yt.YoutubeApiClient client,
+    ) async {
       final manifest = await _yt.videos.streams
           .getManifest(
             videoId,
-            ytClients: <yt.YoutubeApiClient>[yt.YoutubeApiClient.ios],
+            ytClients: <yt.YoutubeApiClient>[client],
             requireWatchPage: false,
           )
-          .timeout(const Duration(seconds: 6));
-      final ua = userAgentFor(yt.YoutubeApiClient.ios);
+          .timeout(const Duration(seconds: 7));
+      final ua = userAgentFor(client);
       if (manifest.hls.isNotEmpty) {
         return (url: manifest.hls.first.url, userAgent: ua);
       }
@@ -806,9 +1064,14 @@ class YoutubeService {
           ..sort((a, b) => _heightOf(b).compareTo(_heightOf(a)));
         return (url: sorted.first.url, userAgent: ua);
       }
-    } catch (_) {
-      // Fall back to existing resolved pipUrl / muxed stream.
+      throw StateError('No PiP stream on $client');
     }
+
+    final apple = await _firstSuccess(<Future<({Uri url, String userAgent})>>[
+      tryAppleClient(yt.YoutubeApiClient.safari),
+      tryAppleClient(yt.YoutubeApiClient.ios),
+    ]);
+    if (apple != null) return apple;
 
     if (existing != null) {
       final fallback = existing.pipUrl ??
@@ -820,24 +1083,74 @@ class YoutubeService {
     return null;
   }
 
-  /// Races the fastest mobile InnerTube clients **in parallel** so whichever
-  /// responds first with valid streams wins immediately (cuts failover from
-  /// ~20s down to ~1s and prevents stuck loads!).
+  /// Races InnerTube clients across 3 fast parallel waves (including Safari HLS,
+  /// TV, iOS, and Mobile Web) so copyrighted Official MVs load reliably even
+  /// when YouTube blocks specific Android clients.
   Future<ResolvedStreams> _raceClientsForStreams(String videoId) async {
-    // Wave 1 (FAST parallel race, no HTML watch page): androidSdkless vs androidVr
+    // Wave 1 (FAST parallel race, no HTML watch page): androidSdkless, androidVr, safari HLS
     final wave1 = await _firstSuccess(<Future<ResolvedStreams>>[
-      _tryClient(videoId, null, requireWatchPage: false),
-      _tryClient(videoId, yt.YoutubeApiClient.androidVr, requireWatchPage: false),
+      _tryClient(videoId, null, requireWatchPage: false, timeoutSeconds: 8),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.androidVr,
+        requireWatchPage: false,
+        timeoutSeconds: 8,
+      ),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.safari,
+        requireWatchPage: false,
+        timeoutSeconds: 8,
+      ),
     ]);
     if (wave1 != null) return wave1;
 
-    // Wave 2 (Fallback parallel race): ios + safari/tv with watch page
+    // Wave 2 (Fallback mobile/TV clients, no watch page): tv, ios, mweb
     final wave2 = await _firstSuccess(<Future<ResolvedStreams>>[
-      _tryClient(videoId, yt.YoutubeApiClient.ios, requireWatchPage: false),
-      _tryClient(videoId, null, requireWatchPage: true),
-      _tryClient(videoId, yt.YoutubeApiClient.androidVr, requireWatchPage: true),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.tv,
+        requireWatchPage: false,
+        timeoutSeconds: 10,
+      ),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.ios,
+        requireWatchPage: false,
+        timeoutSeconds: 10,
+      ),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.mweb,
+        requireWatchPage: false,
+        timeoutSeconds: 10,
+      ),
     ]);
     if (wave2 != null) return wave2;
+
+    // Wave 3 (Watch-page signature deciphering fallback): tv, safari, androidVr, default
+    final wave3 = await _firstSuccess(<Future<ResolvedStreams>>[
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.tv,
+        requireWatchPage: true,
+        timeoutSeconds: 14,
+      ),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.safari,
+        requireWatchPage: true,
+        timeoutSeconds: 14,
+      ),
+      _tryClient(
+        videoId,
+        yt.YoutubeApiClient.androidVr,
+        requireWatchPage: true,
+        timeoutSeconds: 14,
+      ),
+      _tryClient(videoId, null, requireWatchPage: true, timeoutSeconds: 14),
+    ]);
+    if (wave3 != null) return wave3;
 
     throw StateError('Could not load playable streams for $videoId.');
   }
@@ -846,6 +1159,7 @@ class YoutubeService {
     String videoId,
     yt.YoutubeApiClient? client, {
     required bool requireWatchPage,
+    int timeoutSeconds = 9,
   }) async {
     final manifest = await _yt.videos.streams
         .getManifest(
@@ -853,7 +1167,7 @@ class YoutubeService {
           ytClients: client == null ? null : <yt.YoutubeApiClient>[client],
           requireWatchPage: requireWatchPage,
         )
-        .timeout(const Duration(seconds: 8));
+        .timeout(Duration(seconds: timeoutSeconds));
     final resolved = buildResolvedStreams(
       videoId: videoId,
       manifest: manifest,
@@ -907,13 +1221,15 @@ class YoutubeService {
     return AppConstants.fallbackUserAgent;
   }
 
-  /// Turns a stream manifest into quality options (<= 1080p) plus a PiP URL.
+  /// Turns a stream manifest into quality options (<= 1080p) plus a PiP URL,
+  /// supporting progressive muxed, adaptive DASH, AND native HLS (`.m3u8`).
   static ResolvedStreams buildResolvedStreams({
     required String videoId,
     required yt.StreamManifest manifest,
     required String userAgent,
   }) {
     final audio = _bestAudio(manifest.audioOnly);
+    Uri? audioUrl = audio?.url;
 
     final muxedByHeight = <int, yt.VideoStreamInfo>{};
     for (final s in manifest.muxed) {
@@ -922,6 +1238,17 @@ class YoutubeService {
     final videoOnlyByHeight = <int, yt.VideoStreamInfo>{};
     for (final s in manifest.videoOnly) {
       _keepBest(videoOnlyByHeight, s);
+    }
+
+    // Include HLS streams (critical for Safari & iOS clients on restricted MVs!)
+    for (final s in manifest.hls) {
+      if (s is yt.HlsMuxedStreamInfo) {
+        _keepBest(muxedByHeight, s);
+      } else if (s is yt.HlsVideoStreamInfo) {
+        _keepBest(videoOnlyByHeight, s);
+      } else if (audioUrl == null && s is yt.HlsAudioStreamInfo) {
+        audioUrl = s.url;
+      }
     }
 
     final heights = <int>{...muxedByHeight.keys, ...videoOnlyByHeight.keys}.toList()
@@ -935,16 +1262,29 @@ class YoutubeService {
         continue;
       }
       final videoOnly = videoOnlyByHeight[height];
-      if (videoOnly != null && audio != null) {
+      if (videoOnly != null && audioUrl != null) {
         options.add(
           QualityOption(
             height: height,
             videoUrl: videoOnly.url,
-            audioUrl: audio.url,
+            audioUrl: audioUrl,
             muxed: false,
           ),
         );
       }
+    }
+
+    // Safety net: if YouTube returned HLS streams with unknown height metadata,
+    // expose the primary HLS manifest directly (mpv plays .m3u8 natively!).
+    if (options.isEmpty && manifest.hls.isNotEmpty) {
+      options.add(
+        QualityOption(
+          height: AppConstants.defaultMaxHeight,
+          videoUrl: manifest.hls.first.url,
+          muxed: true,
+        ),
+      );
+      audioUrl ??= manifest.hls.first.url;
     }
 
     Uri? pipUrl;
@@ -958,7 +1298,7 @@ class YoutubeService {
     return ResolvedStreams(
       videoId: videoId,
       options: options,
-      audioOnlyUrl: audio?.url,
+      audioOnlyUrl: audioUrl,
       pipUrl: pipUrl,
       userAgent: userAgent,
     );
