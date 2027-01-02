@@ -110,6 +110,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   bool _ended = false;
   bool _stopped = true;
   bool _retriedCurrentTrack = false;
+  bool _ignoringErrors = false;
   String? _error;
   bool _inBackground = false;
   bool _audioOnly = false;
@@ -140,6 +141,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
 
   Stream<String> get noticeStream => _noticeController.stream;
   Stream<List<VideoItem>> get historyStream => _historyController.stream;
+
+  bool get hasError => _error != null;
 
   double get volume => player.state.volume;
 
@@ -230,6 +233,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
         _loading = true;
         _broadcast();
         try {
+          await _stopPreviousSafely();
+          if (token != _loadToken) return;
           await _openVideoOption(option, resolved, token, resumeAt: resumeAt);
           if (token != _loadToken) return;
           _openedAudioOnly = false;
@@ -467,6 +472,8 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     _loading = true;
     _broadcast();
     try {
+      await _stopPreviousSafely();
+      if (token != _loadToken) return;
       await _openVideoOption(option, resolved, token, resumeAt: resumeAt);
       if (token != _loadToken) return;
       _openedAudioOnly = false;
@@ -714,7 +721,10 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       unawaited(_loadSponsorSegments(currentItem.id, token));
     }
 
-    // Activate AudioSession in parallel with stream resolution!
+    // Stop previous track & activate AudioSession IN PARALLEL with stream resolution!
+    // Stopping first clears stale duration/width/tracks from the previous video so
+    // switching tracks NEVER attaches the new audio track prematurely or hits stale errors.
+    final stopFuture = _stopPreviousSafely();
     final sessionFuture = _activateSession();
 
     try {
@@ -722,6 +732,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       final offline = prefs.findDownload(currentItem.id);
       if (offline != null && File(offline.filePath).existsSync()) {
         _currentLocalFilePath = offline.filePath;
+        await stopFuture;
         final sessionOk = await sessionFuture;
         if (token != _loadToken) return;
         await player.open(Media(offline.filePath), play: sessionOk && _wantPlay);
@@ -743,6 +754,7 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
       _resolved = resolved;
 
       final option = resolved.pick(prefs.preferredQuality);
+      await stopFuture;
       final sessionOk = await sessionFuture;
       if (token != _loadToken) return;
 
@@ -754,7 +766,10 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
           await platform.setProperty('user-agent', resolved.userAgent);
         }
         await player.open(
-          Media(resolved.audioOnlyUrl.toString()),
+          Media(
+            resolved.audioOnlyUrl.toString(),
+            httpHeaders: <String, String>{'User-Agent': resolved.userAgent},
+          ),
           play: sessionOk && _wantPlay,
         );
         if (token != _loadToken) return;
@@ -840,8 +855,20 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     }
   }
 
-  /// Opens [option] (or audio-only fallback). For muxed streams, starts playing
-  /// immediately inside `open(..., play: true)` with zero wait!
+  Future<void> _stopPreviousSafely() async {
+    _ignoringErrors = true;
+    try {
+      await player.stop();
+    } catch (_) {
+      // Harmless if already idle.
+    } finally {
+      _ignoringErrors = false;
+    }
+  }
+
+  /// Opens [option] (or audio-only fallback). Listens for the new stream's ready
+  /// signal BEFORE calling `open()` so we never read stale state from the previous
+  /// video and never miss a fast header load.
   Future<void> _openVideoOption(
     QualityOption? option,
     ResolvedStreams resolved,
@@ -858,62 +885,66 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
     if (primary == null) throw StateError('No playable stream found.');
 
     final separateAudio = option?.audioUrl;
-    final shouldAutoPlay =
-        autoPlayIfMuxed && separateAudio == null && (resumeAt == null || resumeAt <= Duration.zero);
+    final needsReadyWait =
+        separateAudio != null || (resumeAt != null && resumeAt > Duration.zero);
+    final shouldAutoPlay = autoPlayIfMuxed && !needsReadyWait;
 
-    await player.open(Media(primary.toString()), play: shouldAutoPlay);
-    if (token != _loadToken) return;
+    Completer<void>? readyCompleter;
+    StreamSubscription<Duration>? durSub;
+    StreamSubscription<int?>? widthSub;
+    StreamSubscription<Tracks>? trackSub;
 
-    await _syncVideoTrack();
-    if (token != _loadToken) return;
+    if (needsReadyWait) {
+      readyCompleter = Completer<void>();
+      void finishReady() {
+        if (!readyCompleter!.isCompleted) readyCompleter.complete();
+      }
 
-    if (separateAudio != null) {
-      await _waitForMediaReady();
-      if (token != _loadToken) return;
-      await player.setAudioTrack(AudioTrack.uri(separateAudio.toString()));
+      durSub = player.stream.duration.listen((d) {
+        if (d > Duration.zero) finishReady();
+      });
+      widthSub = player.stream.width.listen((w) {
+        if (w != null && w > 0) finishReady();
+      });
+      trackSub = player.stream.tracks.listen((t) {
+        if (t.video.length > 2) finishReady();
+      });
     }
-
-    if (resumeAt != null && resumeAt > Duration.zero) {
-      await _waitForMediaReady();
-      if (token != _loadToken) return;
-      await player.seek(resumeAt);
-    }
-  }
-
-  /// Waits briefly until mpv finishes loading the container header (duration,
-  /// width, or video track list appears) so `audio-add` / `seek` succeed reliably.
-  Future<void> _waitForMediaReady() async {
-    if (player.state.duration > Duration.zero ||
-        (player.state.width ?? 0) > 0 ||
-        player.state.tracks.video.length > 2) {
-      return;
-    }
-    final completer = Completer<void>();
-    late final StreamSubscription<Duration> durSub;
-    late final StreamSubscription<int?> widthSub;
-    late final StreamSubscription<Tracks> trackSub;
-    void finish() {
-      if (!completer.isCompleted) completer.complete();
-    }
-
-    durSub = player.stream.duration.listen((d) {
-      if (d > Duration.zero) finish();
-    });
-    widthSub = player.stream.width.listen((w) {
-      if (w != null && w > 0) finish();
-    });
-    trackSub = player.stream.tracks.listen((t) {
-      if (t.video.length > 2) finish();
-    });
 
     try {
-      await completer.future.timeout(const Duration(seconds: 4));
-    } on TimeoutException {
-      // Continue anyway.
+      await player.open(
+        Media(
+          primary.toString(),
+          httpHeaders: <String, String>{'User-Agent': resolved.userAgent},
+        ),
+        play: shouldAutoPlay,
+      );
+      if (token != _loadToken) return;
+
+      await _syncVideoTrack();
+      if (token != _loadToken) return;
+
+      if (readyCompleter != null) {
+        try {
+          await readyCompleter.future.timeout(const Duration(seconds: 5));
+        } on TimeoutException {
+          // Continue anyway; mpv may already be ready.
+        }
+        if (token != _loadToken) return;
+      }
+
+      if (separateAudio != null) {
+        await player.setAudioTrack(AudioTrack.uri(separateAudio.toString()));
+        if (token != _loadToken) return;
+      }
+
+      if (resumeAt != null && resumeAt > Duration.zero) {
+        await player.seek(resumeAt);
+      }
     } finally {
-      await durSub.cancel();
-      await widthSub.cancel();
-      await trackSub.cancel();
+      await durSub?.cancel();
+      await widthSub?.cancel();
+      await trackSub?.cancel();
     }
   }
 
@@ -1007,7 +1038,9 @@ class TubeAudioHandler extends BaseAudioHandler with WidgetsBindingObserver {
   }
 
   void _onPlayerError(String message) {
-    if (_stopped || message.isEmpty) return;
+    if (_stopped || _ignoringErrors || message.isEmpty) return;
+    // Ignore transient mpv teardown errors emitted while switching to a new track.
+    if (_loading && _resolved == null) return;
     // Automatically recover once from transient 403 / expired URL errors
     if (!_retriedCurrentTrack &&
         _currentLocalFilePath == null &&

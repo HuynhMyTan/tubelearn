@@ -18,8 +18,9 @@ void playSingleVideo(
 }) {
   final handler = ref.read(audioHandlerProvider);
   final navigator = Navigator.of(context);
-  final sameVideo =
-      handler.activePlaylistName == null && handler.mediaItem.value?.id == video.id;
+  final sameVideo = !handler.hasError &&
+      handler.activePlaylistName == null &&
+      handler.mediaItem.value?.id == video.id;
 
   if (!sameVideo) {
     unawaited(handler.playSingle(video, audioOnly: audioOnly));
@@ -46,6 +47,7 @@ void playFromList(
   final navigator = Navigator.of(context);
   final safeIndex = index.clamp(0, items.length - 1);
   final sameVideo = !shuffle &&
+      !handler.hasError &&
       playlistName == handler.activePlaylistName &&
       handler.mediaItem.value?.id == items[safeIndex].id;
 
