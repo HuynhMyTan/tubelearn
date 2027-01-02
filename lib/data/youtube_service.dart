@@ -1,11 +1,27 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:http/http.dart' as http;
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' as yt;
 
 import '../core/constants.dart';
 import 'models/stream_models.dart';
 import 'models/video_details.dart';
 import 'models/video_item.dart';
+
+class _InnerTubeProfile {
+  const _InnerTubeProfile({
+    required this.clientName,
+    required this.clientVersion,
+    required this.userAgent,
+    this.extraClient = const <String, Object>{},
+  });
+
+  final String clientName;
+  final String clientVersion;
+  final String userAgent;
+  final Map<String, Object> extraClient;
+}
 
 class _CachedStreams {
   const _CachedStreams(this.streams, this.expiresAt);
@@ -44,9 +60,63 @@ class VideoPage {
 /// * Rich, diverse Official-MV-first related discovery (filtering out remixes
 ///   and long compilation mixes unless the user explicitly asked for them)
 class YoutubeService {
-  YoutubeService({yt.YoutubeExplode? client}) : _yt = client ?? yt.YoutubeExplode();
+  YoutubeService({yt.YoutubeExplode? client, http.Client? httpClient})
+      : _yt = client ?? yt.YoutubeExplode(),
+        _http = httpClient ?? http.Client();
 
   final yt.YoutubeExplode _yt;
+  final http.Client _http;
+
+  static const _InnerTubeProfile _iosPrimary = _InnerTubeProfile(
+    clientName: 'IOS',
+    clientVersion: '20.10.4',
+    userAgent:
+        'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    extraClient: <String, Object>{
+      'deviceMake': 'Apple',
+      'deviceModel': 'iPhone16,2',
+      'osName': 'iPhone',
+      'osVersion': '18.3.2.22D82',
+    },
+  );
+
+  static const _InnerTubeProfile _androidSdkless = _InnerTubeProfile(
+    clientName: 'ANDROID',
+    clientVersion: '20.10.38',
+    userAgent:
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 11) gzip',
+    extraClient: <String, Object>{
+      'osName': 'Android',
+      'osVersion': '11',
+    },
+  );
+
+  static const _InnerTubeProfile _iosSecondary = _InnerTubeProfile(
+    clientName: 'IOS',
+    clientVersion: '20.14.2',
+    userAgent:
+        'com.google.ios.youtube/20.14.2 (iPhone16,2; U; CPU iOS 18_4 like Mac OS X;)',
+    extraClient: <String, Object>{
+      'deviceMake': 'Apple',
+      'deviceModel': 'iPhone16,2',
+      'osName': 'iPhone',
+      'osVersion': '18.4.0.22E240',
+    },
+  );
+
+  static const _InnerTubeProfile _androidVr = _InnerTubeProfile(
+    clientName: 'ANDROID_VR',
+    clientVersion: '1.62.27',
+    userAgent:
+        'com.google.android.apps.youtube.vr.oculus/1.62.27 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+    extraClient: <String, Object>{
+      'deviceMake': 'Oculus',
+      'deviceModel': 'Quest 3',
+      'osName': 'Android',
+      'osVersion': '12L',
+      'androidSdkVersion': 32,
+    },
+  );
 
   final Map<String, _CachedStreams> _streamCache = <String, _CachedStreams>{};
   final Map<String, Future<ResolvedStreams>> _inFlightStreams =
@@ -106,8 +176,16 @@ class YoutubeService {
   }
 
   Future<VideoPage> search(String query) async {
-    final list = await _yt.search.search(query);
-    return VideoPage._(mapVideos(list), list);
+    try {
+      final list = await _yt.search.search(query);
+      return VideoPage._(mapVideos(list), list);
+    } catch (_) {
+      final fallback = await _fetchInnerTubeSearch(query);
+      if (fallback.isNotEmpty) {
+        return VideoPage._(fallback, null);
+      }
+      rethrow;
+    }
   }
 
   /// YouTube-style expanded search: puts exact matches at the top and seamlessly
@@ -116,11 +194,17 @@ class YoutubeService {
     String query, {
     List<String> userTaste = const <String>[],
   }) async {
-    final primaryFuture = _yt.search.search(query);
     final suggestionsFuture = suggestions(query);
-
-    final primaryList = await primaryFuture;
-    final primaryItems = mapVideos(primaryList);
+    yt.VideoSearchList? primaryList;
+    List<VideoItem> primaryItems;
+    try {
+      primaryList = await _yt.search.search(query);
+      primaryItems = mapVideos(primaryList);
+    } catch (_) {
+      // Fallback to direct InnerTube search if youtube_explode_dart hits
+      // "FormatException: Streamed" on an archived livestream result.
+      primaryItems = await _fetchInnerTubeSearch(query);
+    }
 
     final allowRemixOrMix = _explicitlyRequestsRemixOrMix(query);
     final suggs = await suggestionsFuture;
@@ -284,8 +368,119 @@ class YoutubeService {
       }
       return mapVideos(list);
     } catch (_) {
+      return _fetchInnerTubeSearch(query);
+    }
+  }
+
+  /// Direct InnerTube `/youtubei/v1/search` JSON fallback when
+  /// `youtube_explode_dart`'s parser trips on "Streamed ..." date strings.
+  Future<List<VideoItem>> _fetchInnerTubeSearch(String query) async {
+    try {
+      final resp = await _http
+          .post(
+            Uri.parse('https://www.youtube.com/youtubei/v1/search?prettyPrint=false'),
+            headers: const <String, String>{
+              'Content-Type': 'application/json',
+              'User-Agent':
+                  'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1',
+            },
+            body: jsonEncode(<String, Object>{
+              'query': query,
+              'context': const <String, Object>{
+                'client': <String, Object>{
+                  'clientName': 'WEB',
+                  'clientVersion': '2.20250312.04.00',
+                  'hl': 'en',
+                  'gl': 'US',
+                },
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 7));
+      if (resp.statusCode != 200) return const <VideoItem>[];
+      final decoded = jsonDecode(resp.body);
+      if (decoded is! Map<String, dynamic>) return const <VideoItem>[];
+      final items = <VideoItem>[];
+      _collectVideoRenderers(decoded, items);
+      return items;
+    } catch (_) {
       return const <VideoItem>[];
     }
+  }
+
+  static void _collectVideoRenderers(Object? node, List<VideoItem> out) {
+    if (out.length >= 25 || node == null) return;
+    if (node is List) {
+      for (final child in node) {
+        _collectVideoRenderers(child, out);
+        if (out.length >= 25) return;
+      }
+      return;
+    }
+    if (node is! Map) return;
+    final renderer = node['videoRenderer'];
+    if (renderer is Map) {
+      final id = renderer['videoId'];
+      if (id is String && id.length == 11) {
+        final lengthText = _extractText(renderer['lengthText']);
+        // Skip live broadcasts (no lengthText)
+        if (lengthText.isNotEmpty) {
+          final title = _extractText(renderer['title']);
+          final channel = _extractText(renderer['ownerText']);
+          final published = _extractText(renderer['publishedTimeText']);
+          final viewsText = _extractText(renderer['viewCountText']);
+          if (title.isNotEmpty) {
+            out.add(
+              VideoItem(
+                id: id,
+                title: title,
+                channel: channel,
+                thumbnailUrl: 'https://i.ytimg.com/vi/$id/mqdefault.jpg',
+                duration: _parseLengthText(lengthText),
+                viewCount: _parseViewsText(viewsText),
+                publishedText: published.isEmpty ? null : published,
+              ),
+            );
+          }
+        }
+      }
+    }
+    for (final value in node.values) {
+      _collectVideoRenderers(value, out);
+      if (out.length >= 25) return;
+    }
+  }
+
+  static String _extractText(Object? node) {
+    if (node is! Map) return '';
+    final simple = node['simpleText'];
+    if (simple is String) return simple.trim();
+    final runs = node['runs'];
+    if (runs is List) {
+      final buf = StringBuffer();
+      for (final r in runs) {
+        if (r is Map && r['text'] is String) buf.write(r['text']);
+      }
+      return buf.toString().trim();
+    }
+    return '';
+  }
+
+  static Duration? _parseLengthText(String text) {
+    final parts = text.split(':').map(int.tryParse).toList();
+    if (parts.any((p) => p == null)) return null;
+    if (parts.length == 2) {
+      return Duration(minutes: parts[0]!, seconds: parts[1]!);
+    }
+    if (parts.length == 3) {
+      return Duration(hours: parts[0]!, minutes: parts[1]!, seconds: parts[2]!);
+    }
+    return null;
+  }
+
+  static int _parseViewsText(String text) {
+    final digits = text.replaceAll(RegExp(r'[^0-9]'), '');
+    return int.tryParse(digits) ?? 0;
   }
 
   static List<VideoItem> mapVideos(Iterable<yt.Video> videos) {
@@ -1039,43 +1234,37 @@ class YoutubeService {
     return future;
   }
 
-  /// Resolves an Apple-native HLS (`.m3u8`) or iOS-client muxed MP4 stream
+  /// Resolves an Apple-native HLS (`.m3u8`) or muxed MP4 stream directly via
+  /// YouTube's iOS InnerTube API (bypassing `youtube_explode_dart`'s HEAD 403 bug)
   /// specifically for iOS `AVPictureInPictureController` (`AVPlayer`).
   Future<({Uri url, String userAgent})?> resolveIosPipStream(
     String videoId, {
     ResolvedStreams? existing,
   }) async {
-    Future<({Uri url, String userAgent})> tryAppleClient(
-      yt.YoutubeApiClient client,
+    // 1. Instant path if we already resolved an HLS / muxed pipUrl!
+    if (existing?.pipUrl != null) {
+      return (url: existing!.pipUrl!, userAgent: existing.userAgent);
+    }
+
+    // 2. Direct InnerTube iOS player call (fast ~300ms, returns Apple HLS m3u8!)
+    Future<({Uri url, String userAgent})> tryDirectIos(
+      _InnerTubeProfile profile,
     ) async {
-      final manifest = await _yt.videos.streams
-          .getManifest(
-            videoId,
-            ytClients: <yt.YoutubeApiClient>[client],
-            requireWatchPage: false,
-          )
-          .timeout(const Duration(seconds: 7));
-      final ua = userAgentFor(client);
-      if (manifest.hls.isNotEmpty) {
-        return (url: manifest.hls.first.url, userAgent: ua);
-      }
-      if (manifest.muxed.isNotEmpty) {
-        final sorted = manifest.muxed.toList()
-          ..sort((a, b) => _heightOf(b).compareTo(_heightOf(a)));
-        return (url: sorted.first.url, userAgent: ua);
-      }
-      throw StateError('No PiP stream on $client');
+      final resolved = await _fetchInnerTubeStreams(videoId, profile);
+      final pip = resolved.pipUrl ??
+          resolved.options.where((o) => o.muxed).firstOrNull?.videoUrl;
+      if (pip == null) throw StateError('No PiP URL on ${profile.clientName}');
+      return (url: pip, userAgent: resolved.userAgent);
     }
 
     final apple = await _firstSuccess(<Future<({Uri url, String userAgent})>>[
-      tryAppleClient(yt.YoutubeApiClient.safari),
-      tryAppleClient(yt.YoutubeApiClient.ios),
+      tryDirectIos(_iosPrimary),
+      tryDirectIos(_iosSecondary),
     ]);
     if (apple != null) return apple;
 
     if (existing != null) {
-      final fallback = existing.pipUrl ??
-          existing.options.where((o) => o.muxed).firstOrNull?.videoUrl;
+      final fallback = existing.options.where((o) => o.muxed).firstOrNull?.videoUrl;
       if (fallback != null) {
         return (url: fallback, userAgent: existing.userAgent);
       }
@@ -1083,76 +1272,250 @@ class YoutubeService {
     return null;
   }
 
-  /// Races InnerTube clients across 3 fast parallel waves (including Safari HLS,
-  /// TV, iOS, and Mobile Web) so copyrighted Official MVs load reliably even
-  /// when YouTube blocks specific Android clients.
+  /// Resolves playable streams via direct InnerTube `/youtubei/v1/player` POST
+  /// first (bypassing `youtube_explode_dart`'s broken HTTP HEAD check that triggers
+  /// false 403 errors on Official MVs!), falling back to `youtube_explode_dart`
+  /// only as Wave 3.
   Future<ResolvedStreams> _raceClientsForStreams(String videoId) async {
-    // Wave 1 (FAST parallel race, no HTML watch page): androidSdkless, androidVr, safari HLS
+    // Wave 1 (~300ms parallel race): direct InnerTube IOS + ANDROID_SDKLESS
     final wave1 = await _firstSuccess(<Future<ResolvedStreams>>[
-      _tryClient(videoId, null, requireWatchPage: false, timeoutSeconds: 8),
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.androidVr,
-        requireWatchPage: false,
-        timeoutSeconds: 8,
-      ),
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.safari,
-        requireWatchPage: false,
-        timeoutSeconds: 8,
-      ),
+      _fetchInnerTubeStreams(videoId, _iosPrimary, timeoutSeconds: 7),
+      _fetchInnerTubeStreams(videoId, _androidSdkless, timeoutSeconds: 7),
     ]);
     if (wave1 != null) return wave1;
 
-    // Wave 2 (Fallback mobile/TV clients, no watch page): tv, ios, mweb
+    // Wave 2 (~400ms parallel race): direct InnerTube IOS 20.14 + ANDROID_VR 1.62
     final wave2 = await _firstSuccess(<Future<ResolvedStreams>>[
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.tv,
-        requireWatchPage: false,
-        timeoutSeconds: 10,
-      ),
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.ios,
-        requireWatchPage: false,
-        timeoutSeconds: 10,
-      ),
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.mweb,
-        requireWatchPage: false,
-        timeoutSeconds: 10,
-      ),
+      _fetchInnerTubeStreams(videoId, _iosSecondary, timeoutSeconds: 8),
+      _fetchInnerTubeStreams(videoId, _androidVr, timeoutSeconds: 8),
     ]);
     if (wave2 != null) return wave2;
 
-    // Wave 3 (Watch-page signature deciphering fallback): tv, safari, androidVr, default
+    // Wave 3 (Final fallback): youtube_explode_dart with multiple clients
     final wave3 = await _firstSuccess(<Future<ResolvedStreams>>[
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.tv,
-        requireWatchPage: true,
-        timeoutSeconds: 14,
-      ),
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.safari,
-        requireWatchPage: true,
-        timeoutSeconds: 14,
-      ),
-      _tryClient(
-        videoId,
-        yt.YoutubeApiClient.androidVr,
-        requireWatchPage: true,
-        timeoutSeconds: 14,
-      ),
-      _tryClient(videoId, null, requireWatchPage: true, timeoutSeconds: 14),
+      _tryClient(videoId, yt.YoutubeApiClient.ios, requireWatchPage: false, timeoutSeconds: 10),
+      _tryClient(videoId, yt.YoutubeApiClient.androidSdkless, requireWatchPage: false, timeoutSeconds: 10),
+      _tryClient(videoId, yt.YoutubeApiClient.tv, requireWatchPage: true, timeoutSeconds: 14),
     ]);
     if (wave3 != null) return wave3;
 
     throw StateError('Could not load playable streams for $videoId.');
+  }
+
+  Future<ResolvedStreams> _fetchInnerTubeStreams(
+    String videoId,
+    _InnerTubeProfile profile, {
+    int timeoutSeconds = 8,
+  }) async {
+    final resp = await _http
+        .post(
+          Uri.parse('https://www.youtube.com/youtubei/v1/player?prettyPrint=false'),
+          headers: <String, String>{
+            'Content-Type': 'application/json',
+            'User-Agent': profile.userAgent,
+          },
+          body: jsonEncode(<String, Object>{
+            'videoId': videoId,
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+            'context': <String, Object>{
+              'client': <String, Object>{
+                'clientName': profile.clientName,
+                'clientVersion': profile.clientVersion,
+                'userAgent': profile.userAgent,
+                'hl': 'en',
+                'gl': 'US',
+                ...profile.extraClient,
+              },
+            },
+          }),
+        )
+        .timeout(Duration(seconds: timeoutSeconds));
+
+    if (resp.statusCode != 200) {
+      throw StateError('InnerTube ${profile.clientName} HTTP ${resp.statusCode}');
+    }
+    final decoded = jsonDecode(resp.body);
+    if (decoded is! Map<String, dynamic>) {
+      throw StateError('Invalid InnerTube JSON for $videoId');
+    }
+    final resolved = parseInnerTubePlayerJson(
+      videoId: videoId,
+      payload: decoded,
+      userAgent: profile.userAgent,
+    );
+    if (resolved == null || !resolved.isPlayable) {
+      throw StateError('No playable InnerTube streams on ${profile.clientName}');
+    }
+    return resolved;
+  }
+
+  /// Parses raw YouTube InnerTube `/youtubei/v1/player` JSON into [ResolvedStreams]
+  /// (progressive muxed, adaptive video+audio up to 1080p, and Apple HLS PiP URL).
+  static ResolvedStreams? parseInnerTubePlayerJson({
+    required String videoId,
+    required Map<String, dynamic> payload,
+    required String userAgent,
+  }) {
+    final sd = payload['streamingData'];
+    if (sd is! Map<String, dynamic>) return null;
+
+    final hlsRaw = sd['hlsManifestUrl'];
+    final hlsUri = (hlsRaw is String && hlsRaw.isNotEmpty)
+        ? Uri.tryParse(hlsRaw)
+        : null;
+
+    final formats = sd['formats'] is List
+        ? (sd['formats'] as List).whereType<Map<String, dynamic>>().toList()
+        : const <Map<String, dynamic>>[];
+    final adaptive = sd['adaptiveFormats'] is List
+        ? (sd['adaptiveFormats'] as List).whereType<Map<String, dynamic>>().toList()
+        : const <Map<String, dynamic>>[];
+
+    // 1. Pick best audio stream (mp4a preferred, default track preferred, highest bitrate)
+    Uri? bestDefaultAudio;
+    var bestDefaultScore = -1;
+    Uri? bestAnyAudio;
+    var bestAnyScore = -1;
+
+    for (final f in adaptive) {
+      final rawUrl = f['url'];
+      if (rawUrl is! String || rawUrl.isEmpty) continue;
+      final mime = (f['mimeType'] as String? ?? '').toLowerCase();
+      if (!mime.startsWith('audio/')) continue;
+      final uri = Uri.tryParse(rawUrl);
+      if (uri == null) continue;
+
+      final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+      final score = (mime.contains('mp4a') ? 1000000000000 : 0) + bitrate;
+      if (score > bestAnyScore) {
+        bestAnyAudio = uri;
+        bestAnyScore = score;
+      }
+      final track = f['audioTrack'];
+      final isDefault = track is! Map || track['audioIsDefault'] != false;
+      if (!isDefault) continue;
+      if (score > bestDefaultScore) {
+        bestDefaultAudio = uri;
+        bestDefaultScore = score;
+      }
+    }
+    var audioUrl = bestDefaultAudio ?? bestAnyAudio;
+
+    // 2. Pick best muxed & adaptive video per resolution height (<= 1080p)
+    final muxedByHeight = <int, ({Uri url, int score})>{};
+    for (final f in formats) {
+      _keepBestInnerTubeVideo(muxedByHeight, f);
+    }
+    final videoOnlyByHeight = <int, ({Uri url, int score})>{};
+    for (final f in adaptive) {
+      final mime = (f['mimeType'] as String? ?? '').toLowerCase();
+      if (!mime.startsWith('video/')) continue;
+      _keepBestInnerTubeVideo(videoOnlyByHeight, f);
+    }
+
+    final heights = <int>{...muxedByHeight.keys, ...videoOnlyByHeight.keys}.toList()
+      ..sort((a, b) => b.compareTo(a));
+
+    final options = <QualityOption>[];
+    for (final height in heights) {
+      final muxed = muxedByHeight[height];
+      if (muxed != null) {
+        options.add(QualityOption(height: height, videoUrl: muxed.url, muxed: true));
+        continue;
+      }
+      final videoOnly = videoOnlyByHeight[height];
+      if (videoOnly != null && audioUrl != null) {
+        options.add(
+          QualityOption(
+            height: height,
+            videoUrl: videoOnly.url,
+            audioUrl: audioUrl,
+            muxed: false,
+          ),
+        );
+      }
+    }
+
+    // 3. Fallback directly to HLS master playlist if no progressive/adaptive options
+    if (options.isEmpty && hlsUri != null) {
+      options.add(
+        QualityOption(
+          height: AppConstants.defaultMaxHeight,
+          videoUrl: hlsUri,
+          muxed: true,
+        ),
+      );
+      audioUrl ??= hlsUri;
+    }
+
+    Uri? pipUrl = hlsUri;
+    if (pipUrl == null && muxedByHeight.isNotEmpty) {
+      final bestMuxedHeight = muxedByHeight.keys.reduce((a, b) => a > b ? a : b);
+      pipUrl = muxedByHeight[bestMuxedHeight]?.url;
+    }
+
+    final resolved = ResolvedStreams(
+      videoId: videoId,
+      options: options,
+      audioOnlyUrl: audioUrl,
+      pipUrl: pipUrl,
+      userAgent: userAgent,
+    );
+    return resolved.isPlayable ? resolved : null;
+  }
+
+  static void _keepBestInnerTubeVideo(
+    Map<int, ({Uri url, int score})> target,
+    Map<String, dynamic> f,
+  ) {
+    final rawUrl = f['url'];
+    if (rawUrl is! String || rawUrl.isEmpty) return;
+    final uri = Uri.tryParse(rawUrl);
+    if (uri == null) return;
+
+    final height = _parseInnerTubeHeight(
+      f['qualityLabel'] as String?,
+      (f['width'] as num?)?.toInt(),
+      (f['height'] as num?)?.toInt(),
+    );
+    if (height <= 0 || height > AppConstants.maxQualityHeight) return;
+
+    final mime = (f['mimeType'] as String? ?? '').toLowerCase();
+    var codecScore = 0;
+    if (mime.contains('avc1')) {
+      codecScore = 2;
+    } else if (mime.contains('vp09') || mime.contains('vp9')) {
+      codecScore = 1;
+    }
+    if (mime.contains('video/mp4')) codecScore += 1;
+    final bitrate = (f['bitrate'] as num?)?.toInt() ?? 0;
+    final score = codecScore * 1000000000000 + bitrate;
+
+    final current = target[height];
+    if (current == null || score > current.score) {
+      target[height] = (url: uri, score: score);
+    }
+  }
+
+  /// Parses standard YouTube resolution tier (144..1080) from `qualityLabel`
+  /// first so widescreen/cinemascope MVs (e.g., 1920x1012, 1280x676) map cleanly
+  /// to 1080p / 720p.
+  static int _parseInnerTubeHeight(String? qualityLabel, int? width, int? height) {
+    if (qualityLabel != null && qualityLabel.isNotEmpty) {
+      final m = RegExp(r'^(\d{3,4})p').firstMatch(qualityLabel.trim());
+      if (m != null) {
+        final parsed = int.tryParse(m.group(1)!);
+        if (parsed != null && parsed > 0) return parsed;
+      }
+    }
+    if (width != null && height != null && width > 0 && height > 0) {
+      final shortSide = width < height ? width : height;
+      for (final h in const <int>[1080, 720, 480, 360, 240, 144]) {
+        if (shortSide >= h * 0.90) return shortSide > 1100 ? 9999 : h;
+      }
+    }
+    return 0;
   }
 
   Future<ResolvedStreams> _tryClient(
@@ -1369,5 +1732,8 @@ class YoutubeService {
     return 0;
   }
 
-  void dispose() => _yt.close();
+  void dispose() {
+    _http.close();
+    _yt.close();
+  }
 }

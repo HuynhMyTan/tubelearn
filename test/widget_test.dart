@@ -76,6 +76,81 @@ void main() {
     });
   });
 
+  group('YoutubeService.parseInnerTubePlayerJson', () {
+    test('extracts widescreen Official MV options (<=1080p), audio, and HLS PiP URL', () {
+      final payload = <String, dynamic>{
+        'streamingData': <String, dynamic>{
+          'hlsManifestUrl': 'https://manifest.googlevideo.com/api/manifest/hls_variant/test.m3u8',
+          'adaptiveFormats': <Map<String, dynamic>>[
+            <String, dynamic>{
+              'itag': 313,
+              'url': 'https://rr1.googlevideo.com/2160p',
+              'mimeType': 'video/webm; codecs="vp9"',
+              'width': 3840,
+              'height': 2026,
+              'qualityLabel': '2160p',
+              'bitrate': 12000000,
+            },
+            <String, dynamic>{
+              'itag': 137,
+              'url': 'https://rr1.googlevideo.com/1080p_avc',
+              'mimeType': 'video/mp4; codecs="avc1.640028"',
+              'width': 1920,
+              'height': 1012,
+              'qualityLabel': '1080p',
+              'bitrate': 3500000,
+            },
+            <String, dynamic>{
+              'itag': 136,
+              'url': 'https://rr1.googlevideo.com/720p_avc',
+              'mimeType': 'video/mp4; codecs="avc1.4D401F"',
+              'width': 1280,
+              'height': 676,
+              'qualityLabel': '720p',
+              'bitrate': 1800000,
+            },
+            <String, dynamic>{
+              'itag': 140,
+              'url': 'https://rr1.googlevideo.com/audio_140',
+              'mimeType': 'audio/mp4; codecs="mp4a.40.2"',
+              'bitrate': 130000,
+            },
+          ],
+        },
+      };
+
+      final resolved = YoutubeService.parseInnerTubePlayerJson(
+        videoId: '_YzngEllRgM',
+        payload: payload,
+        userAgent: 'ios-ua',
+      );
+      expect(resolved, isNotNull);
+      expect(resolved!.isPlayable, isTrue);
+      expect(resolved.heights, <int>[1080, 720]);
+      expect(resolved.pick(null)?.height, 720);
+      expect(resolved.pick(null)?.videoUrl.toString(), 'https://rr1.googlevideo.com/720p_avc');
+      expect(resolved.pick(null)?.audioUrl.toString(), 'https://rr1.googlevideo.com/audio_140');
+      expect(resolved.pipUrl.toString(), contains('.m3u8'));
+    });
+
+    test('falls back directly to HLS playlist when adaptive formats are absent', () {
+      final payload = <String, dynamic>{
+        'streamingData': <String, dynamic>{
+          'hlsManifestUrl': 'https://manifest.googlevideo.com/only.m3u8',
+        },
+      };
+      final resolved = YoutubeService.parseInnerTubePlayerJson(
+        videoId: 'hlsOnly',
+        payload: payload,
+        userAgent: 'ios-ua',
+      );
+      expect(resolved, isNotNull);
+      expect(resolved!.isPlayable, isTrue);
+      expect(resolved.options.first.muxed, isTrue);
+      expect(resolved.options.first.videoUrl.toString(), 'https://manifest.googlevideo.com/only.m3u8');
+    });
+  });
+
   group('Models & Serialization', () {
     const sample = VideoItem(
       id: 'dQw4w9WgXcQ',
